@@ -10,13 +10,17 @@ struct DepartureRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
+        let arrivalLabel = self.arrivalLabel
         VStack(alignment: .leading, spacing: 6) {
             if isNext && !departure.isCancelledAtDestination {
                 Text("EARLIEST ARRIVAL").font(.caption2.weight(.bold))
                     .tracking(1).foregroundStyle(.secondary)
             }
             if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 4) { departureTime; arrivalTime }
+                VStack(alignment: .leading, spacing: 4) {
+                    departureTime
+                    if let arrivalLabel { arrivalTime(arrivalLabel) }
+                }
                 Text(departure.routeLabel).font(.headline)
                 platform
                 status
@@ -24,10 +28,12 @@ struct DepartureRow: View {
             } else {
                 HStack(alignment: .center, spacing: 8) {
                     departureTime
-                    if !departure.isCancelledAtDestination {
-                        Image(systemName: "arrow.right").font(.caption).foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
-                        arrivalTime
+                    if let arrivalLabel {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.right").font(.caption).foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                            arrivalTime(arrivalLabel)
+                        }
                     }
                     Spacer(minLength: 0)
                     if let minutes = departure.journeyMinutes {
@@ -59,7 +65,7 @@ struct DepartureRow: View {
 
     private func timeColor(for status: ServiceStatus) -> Color {
         switch status {
-        case .delayed: status.color
+        case .delayed, .delayedWithoutEstimate: status.color
         case .early: .green
         default: .primary
         }
@@ -73,15 +79,20 @@ struct DepartureRow: View {
             .accessibilityLabel("Departure \(RailTime.string(shownDepartureTime)), scheduled \(RailTime.string(departure.scheduled))")
     }
 
-    @ViewBuilder private var arrivalTime: some View {
-        if !departure.isCancelledAtDestination {
-            let arrival = hasArrived
-                ? (departure.actualArrival.map { "Arrived \(RailTime.string($0))" } ?? "Arrived")
-                : (departure.expectedArrival.map { "ETA \(RailTime.string($0))" } ?? "Arrival time unavailable")
-            Text(arrival)
-                .font(.subheadline.weight(.medium)).monospacedDigit()
-                .foregroundStyle(hasArrived && departure.actualArrival == nil ? .primary : timeColor(for: departure.journeyStatus))
+    private var arrivalLabel: String? {
+        guard !departure.isCancelledAtDestination else { return nil }
+        if hasArrived {
+            return departure.actualArrival.map { "Arrived \(RailTime.string($0))" } ?? "Arrived"
         }
+        if let expected = departure.expectedArrival { return "ETA \(RailTime.string(expected))" }
+        if displayedStatus == .delayedWithoutEstimate { return nil }
+        return departure.journeyStatus == .delayedWithoutEstimate ? departure.journeyStatus.label : "Arrival time unavailable"
+    }
+
+    private func arrivalTime(_ label: String) -> some View {
+        Text(label)
+            .font(.subheadline.weight(.medium)).monospacedDigit()
+            .foregroundStyle(hasArrived && departure.actualArrival == nil ? .primary : timeColor(for: departure.journeyStatus))
     }
 
     private var platform: some View {
@@ -103,6 +114,7 @@ struct DepartureRow: View {
             }
         } else if !hasArrived || departure.actualArrival != nil && displayedStatus != .unknown {
             Label(displayedStatus.label, systemImage: displayedStatus.symbol)
+                .labelStyle(CompactStatusLabelStyle())
                 .font(.caption.weight(.medium))
                 .foregroundStyle(displayedStatus.color)
         }

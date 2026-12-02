@@ -34,9 +34,13 @@ struct LiveBoardSearches: Codable, Equatable {
     mutating func select(_ station: Station) {
         self.station = station
         if filterStation == station { filterStation = nil }
-        recentStations.removeAll { $0 == station }
+        removeRecentStation(station)
         recentStations.insert(station, at: 0)
         recentStations = Array(recentStations.prefix(10))
+    }
+
+    mutating func removeRecentStation(_ station: Station) {
+        recentStations.removeAll { $0 == station }
     }
 
     mutating func clearSelection() {

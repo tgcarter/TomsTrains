@@ -100,11 +100,7 @@ struct DepartureBoardView: View {
 
                     let upcoming = upcomingDepartures
                     if board.showsInitialLoading {
-                        DepartureLoadingHeader()
-                        ForEach(0..<3) { index in
-                            DepartureSkeletonRow(isNext: index == 0)
-                                .accessibilityHidden(true)
-                        }
+                        BoardLoadingRows(showsEarliestArrival: true)
                     } else if upcoming.isEmpty && board.earlier.isEmpty {
                         ContentUnavailableView(board.errorMessage == nil ? "No Upcoming Trains" : "TomsTrains Unavailable",
                             systemImage: board.errorMessage == nil ? "tram" : "wifi.exclamationmark",
@@ -216,16 +212,17 @@ struct DepartureBoardView: View {
     }
 
     @ViewBuilder private func trackedPosition(_ departure: Departure) -> some View {
-        if departure.isBetweenStations, let last = departure.lastReportedStop, let next = departure.nextReportedStop {
-            Label("Between \(last.name) and \(next.name)", systemImage: "tram.fill")
-                .font(.subheadline).foregroundStyle(.blue)
-        } else if let last = departure.lastReportedStop {
-            Label("Last reported at \(last.name)", systemImage: "tram.fill")
-                .font(.subheadline).foregroundStyle(.blue)
-        } else {
-            Label("Tracking to \(departure.callingAt.first?.shortName ?? departure.destination)", systemImage: "pin.fill")
-                .font(.subheadline).foregroundStyle(.blue)
+        Group {
+            if departure.isBetweenStations, let last = departure.lastReportedStop, let next = departure.nextReportedStop {
+                Label("Between \(last.name) and \(next.name)", systemImage: "tram.fill")
+            } else if let last = departure.lastReportedStop {
+                Label("Last reported at \(last.name)", systemImage: "tram.fill")
+            } else {
+                Label("Tracking to \(departure.callingAt.first?.shortName ?? departure.destination)", systemImage: "pin.fill")
+            }
         }
+        .labelStyle(CompactStatusLabelStyle())
+        .font(.subheadline).foregroundStyle(.blue)
         if let next = departure.nextReportedStop {
             Text("Next: \(next.name) · \(next.timeLabel)").font(.caption).foregroundStyle(.secondary)
         }

@@ -33,6 +33,25 @@ final class StationDirectoryTests: XCTestCase {
         XCTAssertEqual(cleared.recentStations.map(\.rawValue), ["CBG", "STP"])
     }
 
+    func testDeletingLiveRecentStationPersists() {
+        let suite = "live-board-search-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var searches = LiveBoardSearches()
+        searches.select(.stNeots)
+        searches.select(.stPancras)
+        searches.select(.kingsCross)
+        searches.clearSelection()
+        searches.save(to: defaults)
+
+        var restored = LiveBoardSearches.load(from: defaults)
+        restored.removeRecentStation(.stPancras)
+        restored.save(to: defaults)
+
+        XCTAssertEqual(LiveBoardSearches.load(from: defaults).recentStations, [.kingsCross, .stNeots])
+    }
+
     func testAuthenticatedNationalRailRequestAndDecode() async throws {
         let directory = StationDirectory(apiKey: "stations-test-key", transport: { request in
             XCTAssertEqual(request.url, StationDirectory.endpoint)

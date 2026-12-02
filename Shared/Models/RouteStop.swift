@@ -106,7 +106,7 @@ struct RouteStop: Identifiable, Equatable, Codable, Sendable {
         switch timingStatus {
         case .onTime: return "Expected on time"
         case .delayed(let minutes): return "Expected \(minutes) min late"
-        case .delayedWithoutEstimate: return "Delayed · no estimate"
+        case .delayedWithoutEstimate: return ServiceStatus.delayedWithoutEstimate.label
         case .early(let minutes): return "Expected \(minutes) min early"
         case .disrupted(let message): return message
         default: return "Awaiting update"

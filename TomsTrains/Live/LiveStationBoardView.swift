@@ -101,6 +101,9 @@ struct LiveStationBoardView: View {
                                         StationResultLabel(station: result)
                                     }
                                     .buttonStyle(.plain)
+                                    .stationRemovalSwipeAction(label: Text("Remove \(result.name) from recent searches")) {
+                                        searches.removeRecentStation(result)
+                                    }
                                 }
                             }
                         } header: {
@@ -201,7 +204,9 @@ struct LiveStationBoardView: View {
                 BoardFooter(updatedAt: board.updatedAt)
             }
         } else if message == nil {
-            ProgressView("Loading \(mode.rawValue.lowercased())…")
+            Section {
+                BoardLoadingRows(message: mode == .arrivals ? "Checking the latest arrivals…" : "Checking the latest departures…")
+            }
         }
     }
 
@@ -303,12 +308,10 @@ private struct LiveStationTrainRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(RailTime.string(train.boardTime))
-                    .font(.title2.weight(.semibold).monospacedDigit())
-                    .strikethrough(train.status == .cancelled)
-                Text(train.headline).font(.subheadline.weight(.semibold))
-                Spacer(minLength: 0)
+            ViewThatFits(in: .horizontal) {
+                heading(alignment: .firstTextBaseline)
+                    .fixedSize(horizontal: true, vertical: false)
+                heading(alignment: .top)
             }
             HStack {
                 Label(train.statusLabel(for: mode), systemImage: train.status.symbol)
@@ -322,6 +325,16 @@ private struct LiveStationTrainRow: View {
             }
         }
         .trainBoardRowStyle(isPast: train.actual != nil)
+    }
+
+    private func heading(alignment: VerticalAlignment) -> some View {
+        HStack(alignment: alignment, spacing: 10) {
+            Text(RailTime.string(train.boardTime))
+                .font(.title2.weight(.semibold).monospacedDigit())
+                .strikethrough(train.status == .cancelled)
+            Text(train.headline).font(.subheadline.weight(.semibold))
+            Spacer(minLength: 0)
+        }
     }
 }
 

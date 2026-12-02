@@ -354,11 +354,11 @@ final class NationalRailTests: XCTestCase {
         XCTAssertEqual(atBoarding.status, .delayedWithoutEstimate)
         XCTAssertEqual(ServiceSummary(service: atBoarding, isTracked: true).status, .delayedWithoutEstimate)
         XCTAssertNil(atBoarding.expectedArrival)
-        XCTAssertEqual(atBoarding.routeStops?.first(where: \.isBoarding)?.timingLabel, "Delayed · no estimate")
+        XCTAssertEqual(atBoarding.routeStops?.first(where: \.isBoarding)?.timingLabel, "Delayed")
 
         let atDestination = try decode(Self.board(destinationChanges: ["arrivalType": "Delayed", "departureType": "NoLog"]))
         XCTAssertEqual(atDestination.journeyStatus, .delayedWithoutEstimate)
-        XCTAssertEqual(atDestination.routeStops?.first(where: \.isDestination)?.timingLabel, "Delayed · no estimate")
+        XCTAssertEqual(atDestination.routeStops?.first(where: \.isDestination)?.timingLabel, "Delayed")
         XCTAssertNil(atDestination.expectedArrival)
     }
 

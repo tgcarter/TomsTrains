@@ -14,8 +14,7 @@ extension ServiceStatus {
         switch self {
         case .onTime, .early: .green
         case .delayed(let minutes): minutes > 10 ? .red : .orange
-        case .delayedWithoutEstimate: .orange
-        case .cancelled: .red
+        case .delayedWithoutEstimate, .cancelled: .red
         case .unknown: .secondary
         case .disrupted: .orange
         }

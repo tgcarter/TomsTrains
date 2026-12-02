@@ -20,6 +20,10 @@ struct JourneyStopRow: View {
         let completed = !stop.isCancelled && Double(index) <= progress
         let hasDeparted = stop.actualDeparture.map { $0 <= (stop.reportedAt ?? .distantPast) } == true
             || progress > Double(index)
+        let timingStatus = stop.timingStatus
+        let timingLabel = stop.timingLabel
+        let timeLabel = stop.timeLabel
+        let showsDelayInTimeColumn = timingStatus == .delayedWithoutEstimate && timeLabel == timingLabel
         let progressColor = Color.accentColor
         let color: Color = stop.isCancelled ? .red : (completed ? progressColor : .secondary)
         let incomingColor: Color = Double(index) <= progress ? progressColor : .secondary
@@ -31,8 +35,8 @@ struct JourneyStopRow: View {
                     .strikethrough(stop.isCancelled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text(stop.timeLabel).monospacedDigit()
-                    .foregroundStyle(stop.isCancelled ? Color.red : .primary)
+                Text(timeLabel).monospacedDigit()
+                    .foregroundStyle(stop.isCancelled || showsDelayInTimeColumn ? timingStatus.color : .primary)
                     .fixedSize()
             }
             if marksBoardStation && (stop.isDestination || stop.isBoarding) {
@@ -48,9 +52,11 @@ struct JourneyStopRow: View {
                 Text(stop.platform.flatMap { $0.isEmpty ? nil : "Platform \($0)" } ?? "Platform —")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Text(stop.timingLabel)
-                .font(.caption).foregroundStyle(stop.timingStatus.color)
-                .fixedSize(horizontal: false, vertical: true)
+            if !showsDelayInTimeColumn {
+                Text(timingLabel)
+                    .font(.caption).foregroundStyle(timingStatus.color)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let scheduled = stop.differingScheduledTime {
                 Text("Scheduled \(RailTime.string(scheduled))")
                     .font(.caption2).foregroundStyle(.secondary)

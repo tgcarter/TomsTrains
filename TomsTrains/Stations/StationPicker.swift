@@ -190,15 +190,8 @@ struct StationSearch<IdleContent: View>: View {
         case .multiple(let selected, _) where selected.wrappedValue.contains(station):
             StationResultLabel(station: station, isSelected: true)
                 .accessibilityAddTraits(.isSelected)
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    if selected.wrappedValue.count > 1 {
-                        Button(role: .destructive) {
-                            selected.wrappedValue.removeAll { $0 == station }
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .accessibilityLabel("Remove \(station.name)")
-                    }
+                .stationRemovalSwipeAction(label: Text("Remove \(station.name)"), isEnabled: selected.wrappedValue.count > 1) {
+                    selected.wrappedValue.removeAll { $0 == station }
                 }
         default:
             let unavailable = isExcluded(station)
@@ -275,5 +268,18 @@ struct StationResultLabel: View {
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+    }
+}
+
+extension View {
+    func stationRemovalSwipeAction(label: Text, isEnabled: Bool = true, action: @escaping () -> Void) -> some View {
+        swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if isEnabled {
+                Button(role: .destructive, action: action) {
+                    Image(systemName: "trash")
+                }
+                .accessibilityLabel(label)
+            }
+        }
     }
 }
