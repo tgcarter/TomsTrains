@@ -129,6 +129,7 @@ struct LiveBoardState {
 
     mutating func receive(_ board: LiveStationBoard, id: UUID) {
         guard refreshID == id, selection?.matches(board) == true else { return }
+        var board = board
         if let cached = self.board(for: selection), !cached.servicesUnavailable {
             if board.servicesUnavailable {
                 fail(RailAPIError.unavailable.localizedDescription, id: id)
@@ -137,6 +138,10 @@ struct LiveBoardState {
             if board.updatedAt < cached.updatedAt {
                 refreshID = nil
                 return
+            }
+            let previous = Dictionary(uniqueKeysWithValues: cached.trains.map { ($0.id, $0) })
+            for index in board.trains.indices {
+                if let report = previous[board.trains[index].id] { board.trains[index].retainReportDetails(from: report) }
             }
         }
         snapshot = board
@@ -193,7 +198,7 @@ struct LiveBoardPages {
 
 struct LiveStationTrain: Identifiable, Sendable {
     let id: String
-    let headline: String
+    var headline: String
     let scheduled: Date
     var expected: Date?
     var actual: Date?
@@ -206,23 +211,31 @@ struct LiveStationTrain: Identifiable, Sendable {
     var stops: [RouteStop]
     var rid: String? = nil
     var reasonCode: Int? = nil
+    var destinationReport: ServiceDestination? = nil
+    var skippedStation: Station? = nil
     var boardTime: Date { actual ?? expected ?? scheduled }
 
-    mutating func retainReason(from previous: LiveStationTrain) {
-        guard reason == nil, (status == .cancelled) == (previous.status == .cancelled) else { return }
-        switch status {
-        case .onTime, .early: return
-        default: break
-        }
-        if reasonCode == nil { reasonCode = previous.reasonCode }
-        if reasonCode == previous.reasonCode { reason = previous.reason }
+    var routeChangeLabel: String? {
+        guard status != .cancelled else { return nil }
+        let notices = [destinationReport?.terminationNotice, skippedStation.map { "Not calling at \($0.shortName)" }].compactMap { $0 }
+        return notices.isEmpty ? nil : notices.joined(separator: " · ")
     }
 
+    mutating func retainReportDetails(from previous: LiveStationTrain) {
+        let retained = reasonReport.retaining(from: previous.reasonReport)
+        reasonCode = retained.code
+        reason = retained.text
+        if let report = destinationReport?.retainingSchedule(from: previous.destinationReport) {
+            destinationReport = report
+            if let name = report.name { headline = "To \(name)" }
+        }
+    }
+
+    private var reasonReport: DisruptionReason { DisruptionReason(code: reasonCode, text: reason, status: status) }
+
     func explaining(using reasons: [Int: NationalRailReference.Reason]) -> LiveStationTrain {
-        guard reason == nil, let reasonCode,
-              let text = reasons[reasonCode]?.explanation(isCancelled: status == .cancelled) else { return self }
         var explained = self
-        explained.reason = text
+        explained.reason = reasonReport.explaining(using: reasons).text
         return explained
     }
 
@@ -234,10 +247,11 @@ struct LiveStationTrain: Identifiable, Sendable {
 
     static func ordered(_ trains: [LiveStationTrain]) -> [LiveStationTrain] {
         var byID: [String: LiveStationTrain] = [:]
-        for train in trains {
+        for var train in trains {
             if let previous = byID[train.id] {
                 if previous.actual != nil && train.actual == nil { continue }
                 if train.observedAt < previous.observedAt && (previous.actual != nil || train.actual == nil) { continue }
+                train.retainReportDetails(from: previous)
             }
             byID[train.id] = train
         }
@@ -328,7 +342,7 @@ struct LiveStationBoardProvider: Sendable {
         var updated: LiveStationTrain
         if let rid = train.rid {
             let data = try await departures.serviceDetailsData(forRID: rid)
-            updated = try Self.decodeDetails(data, for: train, at: station, now: now)
+            updated = try Self.decodeDetails(data, for: train, at: station, filter: filter, now: now)
         } else {
             // Arrivals use public service IDs. Keep looking for the same arrival
             // briefly after its time so the sheet can receive the arrival report.
@@ -337,7 +351,7 @@ struct LiveStationBoardProvider: Sendable {
             guard let match = board.trains.first(where: { $0.id == train.id }) else { throw RailAPIError.serviceNotFound }
             guard match.observedAt >= train.observedAt else { return train }
             updated = match
-            updated.retainReason(from: train)
+            updated.retainReportDetails(from: train)
         }
         return updated.explaining(using: try await reasons(for: [updated]))
     }
@@ -351,12 +365,14 @@ struct LiveStationBoardProvider: Sendable {
         }
     }
 
-    static func decodeDetails(_ data: Data, for train: LiveStationTrain, at station: Station, now: Date) throws -> LiveStationTrain {
-        let object = try DarwinDecoder.object(data)
-        guard let rid = train.rid, object["rid"] as? String == rid,
-              let observed = DarwinDecoder.time(object["generatedAt"]), RailDate.isFreshReport(observed, at: now) else {
+    static func decodeDetails(_ data: Data, for train: LiveStationTrain, at station: Station, filter: Station? = nil,
+                              now: Date) throws -> LiveStationTrain {
+        guard let rid = train.rid, let report = try DarwinDecoder.ServiceDetails(data, rid: rid),
+              RailDate.isFreshReport(report.observedAt, at: now) else {
             throw RailAPIError.invalidResponse
         }
+        let object = report.object
+        let observed = report.observedAt
         guard observed >= train.observedAt else { return train }
         var updated = train
         updated.observedAt = observed
@@ -367,16 +383,14 @@ struct LiveStationBoardProvider: Sendable {
             updated.platform = nil
             updated.reason = DarwinDecoder.reasonText(object["cancelReason"])
             updated.reasonCode = DarwinDecoder.reasonCode(object["cancelReason"])
-            updated.retainReason(from: train)
+            updated.retainReportDetails(from: train)
             for index in updated.stops.indices where updated.stops[index].actual == nil {
                 updated.stops[index].isCancelled = true
             }
             return updated
         }
-        guard let locations = object["locations"] as? [[String: Any]],
-              let index = locations.firstIndex(where: {
-                  $0["crs"] as? String == station.rawValue && DarwinDecoder.time($0["std"]) == train.scheduled
-              }) else { throw RailAPIError.invalidResponse }
+        guard let locations = report.locations,
+              let index = report.boardingIndex(at: station, scheduled: train.scheduled) else { throw RailAPIError.invalidResponse }
         let call = locations[index]
         let status = DarwinDecoder.status(call, arrival: false, observed: observed)
         updated.status = status
@@ -387,7 +401,12 @@ struct LiveStationBoardProvider: Sendable {
         let reason = call[reasonKey].flatMap { $0 is NSNull ? nil : $0 } ?? object[reasonKey]
         updated.reason = DarwinDecoder.reasonText(reason)
         updated.reasonCode = DarwinDecoder.reasonCode(reason)
-        updated.retainReason(from: train)
+        let onward = Array(locations.dropFirst(index + 1))
+        updated.destinationReport = DarwinDecoder.serviceDestination(object, onward: onward)
+        if let filter, !DarwinDecoder.calls(at: filter, in: onward).isEmpty {
+            updated.skippedStation = DarwinDecoder.skips(filter, service: object, onward: onward) ? filter : nil
+        }
+        updated.retainReportDetails(from: train)
         updated.stops = DarwinDecoder.routeStops(locations, boarding: index, destination: nil, observed: observed,
             id: train.id, includesSuppressedEndpoints: true)
         return updated
@@ -412,7 +431,7 @@ struct LiveStationBoardProvider: Sendable {
         let trains = services.compactMap { service -> LiveStationTrain? in
             if let filter, !matches(service, mode: mode, filter: filter) { return nil }
             return switch mode {
-            case .departures: departure(service, at: station, observed: observed,
+            case .departures: departure(service, at: station, filter: filter, observed: observed,
                 hidePlatforms: object["platformsAreHidden"] as? Bool == true, includeRecent: includeRecent)
             case .arrivals: arrival(service, at: station, observed: observed, hidePlatforms: object["platformAvailable"] as? Bool == false)
             }
@@ -433,17 +452,20 @@ struct LiveStationBoardProvider: Sendable {
 
     private static func matches(_ service: [String: Any], mode: LiveBoardMode, filter: Station) -> Bool {
         let serviceCancelled = DarwinDecoder.isWithdrawn(service) || (service["eta"] as? String)?.lowercased() == "cancelled"
-        if service["filterLocationCancelled"] as? Bool == true && !serviceCancelled { return false }
         func callsThere(_ call: [String: Any]) -> Bool {
             call["crs"] as? String == filter.rawValue && (serviceCancelled || !DarwinDecoder.isWithdrawn(call))
         }
         switch mode {
         case .departures:
+            guard service["filterLocationOperational"] as? Bool != true else { return false }
             let onward = service["subsequentLocations"] as? [[String: Any]] ?? []
-            if onward.contains(where: { DarwinDecoder.isPassengerCall($0) && callsThere($0) }) { return true }
+            if service["filterLocationCancelled"] as? Bool == true || !DarwinDecoder.calls(at: filter, in: onward).isEmpty {
+                return true
+            }
             return (service["currentDestinations"] as? [[String: Any]] ?? service["destination"] as? [[String: Any]] ?? [])
                 .contains { callsThere($0) && $0["isOperationalEndPoint"] as? Bool != true && $0["assocIsCancelled"] as? Bool != true }
         case .arrivals:
+            if service["filterLocationCancelled"] as? Bool == true && !serviceCancelled { return false }
             let previous = service["previousCallingPoints"] as? [[String: Any]] ?? []
             let calls = previous.filter { $0["serviceChangeRequired"] as? Bool != true && $0["assocIsCancelled"] as? Bool != true }
                 .flatMap { $0["callingPoint"] as? [[String: Any]] ?? [] }
@@ -453,7 +475,7 @@ struct LiveStationBoardProvider: Sendable {
         }
     }
 
-    private static func departure(_ service: [String: Any], at station: Station, observed: Date,
+    private static func departure(_ service: [String: Any], at station: Station, filter: Station?, observed: Date,
                                   hidePlatforms: Bool, includeRecent: Bool) -> LiveStationTrain? {
         guard service["isPassengerService"] as? Bool != false, service["isOperationalCall"] as? Bool != true,
               let id = service["rid"] as? String, let scheduled = DarwinDecoder.time(service["std"]) else { return nil }
@@ -470,14 +492,16 @@ struct LiveStationBoardProvider: Sendable {
         let hidesPlatform = hidePlatforms && (!includeRecent || actual == nil)
         let platform = hidesPlatform ? nil : DarwinDecoder.platform(service, observed: observed)
         if hidesPlatform { call["platform"] = nil }
-        let identity = "\(id)-\(scheduled.timeIntervalSinceReferenceDate)"
+        let identity = BoardingCall(serviceID: id, station: station, scheduled: scheduled).id
         let route = DarwinDecoder.routeStops(previous + [call] + subsequent, boarding: previous.count, destination: nil,
             observed: observed, id: identity)
-        let destination = names(in: service["currentDestinations"]) ?? names(in: service["destination"])
-        return LiveStationTrain(id: identity, headline: destination.map { "To \($0)" } ?? "Destination unavailable",
+        let destination = DarwinDecoder.serviceDestination(service, onward: subsequent)
+        let skipped = filter.flatMap { DarwinDecoder.skips($0, service: service, onward: subsequent) ? $0 : nil }
+        return LiveStationTrain(id: identity, headline: destination.name.map { "To \($0)" } ?? "Destination unavailable",
             scheduled: scheduled, expected: expected, actual: actual, observedAt: observed, status: status, platform: platform,
             operatorName: service["operator"] as? String ?? "National Rail", operatorCode: service["operatorCode"] as? String,
-            reason: DarwinDecoder.reasonText(reason), stops: route, rid: id, reasonCode: DarwinDecoder.reasonCode(reason))
+            reason: DarwinDecoder.reasonText(reason), stops: route, rid: id, reasonCode: DarwinDecoder.reasonCode(reason),
+            destinationReport: destination, skippedStation: skipped)
     }
 
     private static func arrival(_ service: [String: Any], at station: Station, observed: Date,
@@ -495,25 +519,13 @@ struct LiveStationBoardProvider: Sendable {
             isCancelled: timing.status == .cancelled, estimate: timing.estimate,
             isBoarding: false, isDestination: true, platform: platform, reportedAt: observed,
             scheduledArrival: scheduled, forecastEvent: .arrival)
-        let origin = names(in: service["currentOrigins"]) ?? names(in: service["origin"])
+        let origin = DarwinDecoder.endpointNames(service["currentOrigins"]) ?? DarwinDecoder.endpointNames(service["origin"])
         return LiveStationTrain(id: id, headline: origin.map { "From \($0)" } ?? "Origin unavailable",
             scheduled: scheduled, expected: timing.expected, actual: timing.actual, observedAt: observed,
             status: timing.status, platform: platform,
             operatorName: service["operator"] as? String ?? "National Rail", operatorCode: service["operatorCode"] as? String,
             reason: DarwinDecoder.reasonText(reason), stops: previous + [call] + subsequent,
             reasonCode: DarwinDecoder.reasonCode(reason))
-    }
-
-    private static func names(in value: Any?) -> String? {
-        let names = (value as? [[String: Any]] ?? []).compactMap { location -> String? in
-            guard location["isOperationalEndPoint"] as? Bool != true,
-                  let name = location["locationName"] as? String, !name.isEmpty else { return nil }
-            if let via = location["via"] as? String, !via.isEmpty {
-                return name + " " + via
-            }
-            return name
-        }
-        return names.isEmpty ? nil : names.joined(separator: " / ")
     }
 
     private static func publicTime(_ value: Any?, near reference: Date) -> Date? {

@@ -4,6 +4,20 @@ import XCTest
 #endif
 
 final class RouteSettingsTests: XCTestCase {
+    func testDirectionAndResetUseTheFirstOccurrenceOfARepeatedLondonTime() {
+        let settings = RouteSettings(swapMinutes: 90, resetMinutes: 180)
+        let firstOccurrence = date("2026-10-25T00:30:00Z")
+        let repeatedHour = date("2026-10-25T01:15:00Z")
+        let reset = date("2026-10-25T03:00:00Z")
+        XCTAssertTrue(settings.isReversed(at: firstOccurrence))
+        XCTAssertTrue(settings.isReversed(at: repeatedHour))
+        XCTAssertEqual(settings.nextTransition(after: firstOccurrence), reset)
+        XCTAssertFalse(settings.isReversed(at: reset))
+
+        let earlyReset = RouteSettings(swapMinutes: 180, resetMinutes: 90)
+        XCTAssertEqual(earlyReset.travelDayStart(at: repeatedHour), firstOccurrence)
+        XCTAssertEqual(earlyReset.travelDayEnd(after: firstOccurrence), date("2026-10-26T01:30:00Z"))
+    }
     private func date(_ value: String) -> Date { ISO8601DateFormatter().date(from: value)! }
 
     func testTravelDayCutoffUsesResetTimeAcrossMidnightAndClockChanges() {

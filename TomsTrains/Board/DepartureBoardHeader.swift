@@ -3,6 +3,7 @@ import SwiftUI
 struct DepartureBoardHeader: View {
     let title: String
     var trailingSpace: CGFloat = 0
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Section {
@@ -10,8 +11,8 @@ struct DepartureBoardHeader: View {
         } header: {
             Text(title)
                 .font(.largeTitle.bold())
-                .lineLimit(1)
-                .minimumScaleFactor(0.25)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.25)
                 .allowsTightening(true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.trailing, trailingSpace)
@@ -72,7 +73,7 @@ struct BoardPageButton: View {
                 Spacer()
                 if isLoading { ProgressView() }
             }
+            .disabled(isLoading)
         }
-        .disabled(isLoading)
     }
 }

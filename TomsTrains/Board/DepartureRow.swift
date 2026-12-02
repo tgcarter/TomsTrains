@@ -5,7 +5,7 @@ struct DepartureRow: View {
     let isNext: Bool
     var isEarlier = false
     var showsJourneyStatus = false
-    private var displayedStatus: ServiceStatus { showsJourneyStatus ? departure.journeyStatus : departure.status }
+    private var displayedStatus: ServiceStatus { showsJourneyStatus ? departure.journeyStatus : departure.boardStatus }
     private var hasArrived: Bool { showsJourneyStatus && TrackedJourney(departure: departure).hasArrived }
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -50,6 +50,9 @@ struct DepartureRow: View {
                     Spacer(minLength: 8)
                     operatorLabel
                 }
+            }
+            if let notice = departure.terminationNotice {
+                Text(notice).font(.caption).foregroundStyle(.orange)
             }
         }
         .trainBoardRowStyle(isPast: isEarlier)
@@ -105,6 +108,9 @@ struct DepartureRow: View {
             if departure.status == .cancelled {
                 Label("Cancelled", systemImage: "xmark.circle")
                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            } else if departure.isCancelledAtDestination {
+                Label(departure.boardStatus.label, systemImage: departure.boardStatus.symbol)
+                    .font(.caption.weight(.medium)).foregroundStyle(departure.boardStatus.color)
             } else if let actual = departure.routeStops?.first(where: \.isBoarding)?.actualDeparture {
                 Text("Departed \(RailTime.string(actual)) · \(departure.departureStatus.label)")
                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)

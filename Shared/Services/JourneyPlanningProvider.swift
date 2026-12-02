@@ -35,28 +35,11 @@ struct PlannedJourney: Decodable {
         var isTrain: Bool { JourneyPlanningProvider.railModes.contains(mode) }
 
         var operatorCode: String? {
-            guard let agencyId else { return nil }
-            // The GB timetable prefixes National Rail agency codes with an equals sign.
-            let code = agencyId.hasPrefix("=") ? String(agencyId.dropFirst()) : agencyId
-            switch code {
-            case "LF": return "LD"
-            case "LM":
-                switch routeShortName?.uppercased() {
-                case "LNR": return "LN"
-                case "WMR": return "WM"
-                default: return "LM"
-                }
-            default: return code
-            }
+            RailOperator.code(agencyId, name: agencyName, route: routeShortName)
         }
 
         var operatorName: String {
-            switch operatorCode {
-            case "LN": return "London Northwestern Railway"
-            case "WM": return "West Midlands Railway"
-            case "LM": return "London Northwestern Railway and West Midlands Railway"
-            default: return agencyName ?? "Train"
-            }
+            RailOperator.displayName(code: operatorCode, fallback: agencyName ?? "Train")
         }
 
         var changesStationOnFoot: Bool {

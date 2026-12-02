@@ -44,9 +44,10 @@ struct NationalRailProvider: DepartureProviding {
             guard start < cutoff else { break }
             let window = min(120, max(1, Int(ceil(cutoff.timeIntervalSince(start) / 60))))
             loaded += try await boards(selection: selection, start: start, window: window)
-            var seen = Set<String>()
-            departures = Departure.board(from: loaded.flatMap(\.departures), at: date,
-                limit: Int.max, selection: selection).filter { (!tomorrow || $0.scheduled >= searchStart) && $0.scheduled < cutoff && seen.insert($0.id).inserted }
+            let inTravelDay = loaded.flatMap(\.departures).filter {
+                (!tomorrow || $0.scheduled >= searchStart) && $0.scheduled < cutoff
+            }
+            departures = Departure.board(from: inTravelDay, at: date, limit: Int.max, selection: selection)
             searchedUntil = min(cutoff, start.addingTimeInterval(Double(window * 60)))
             // A later departure may overtake a slower train. Search through the
             // latest arrival in the visible page before declaring it complete.
@@ -82,9 +83,9 @@ struct NationalRailProvider: DepartureProviding {
         guard loaded.allSatisfy({ RailDate.isFreshReport($0.fetchedAt, at: date) }) else {
             throw RailAPIError.unavailable
         }
-        var seen = Set<String>()
+        var seen = Set<BoardingCall>()
         let matches = loaded.flatMap(\.departures).filter {
-            rule.matches($0) && $0.scheduled == scheduled && seen.insert($0.id).inserted
+            rule.matches($0) && $0.scheduled == scheduled && seen.insert($0.boardingCall).inserted
         }
         // Never silently pick another service when the timetable has changed or is ambiguous.
         return matches.count == 1 ? matches.first : nil
@@ -135,23 +136,34 @@ struct NationalRailProvider: DepartureProviding {
     }
 
     func stationBoardData(origin: Station, destination: Station?, start: Date, window: Int) async throws -> [Data] {
-        let end = start.addingTimeInterval(Double(window * 60))
-        var cursor = start
+        // The request path represents London time to whole seconds.
+        var cursor = Date(timeIntervalSinceReferenceDate: floor(start.timeIntervalSinceReferenceDate))
+        let end = cursor.addingTimeInterval(Double(window * 60))
         var results: [Data] = []
         // Follow explicitly truncated boards; never silently drop a busy station's services.
         while cursor < end {
             try Task.checkCancellation()
-            let request = request(origin: origin, destination: destination, start: cursor,
-                window: max(1, Int(ceil(end.timeIntervalSince(cursor) / 60))))
+            let remainingMinutes = max(1, Int(ceil(end.timeIntervalSince(cursor) / 60)))
+            let request = request(origin: origin, destination: destination, start: cursor, window: remainingMinutes)
             let data = try await send(request, key: apiKey)
             let object = try DarwinDecoder.object(data)
             results.append(data)
             guard object["isTruncated"] as? Bool == true else { break }
             let services = object["trainServices"] as? [[String: Any]] ?? []
-            guard let last = services.compactMap({ DarwinDecoder.time($0["std"]) }).max(), last >= cursor else {
+            guard remainingMinutes > 1, let last = services.compactMap({ DarwinDecoder.time($0["std"]) }).max(),
+                  last >= cursor, last < end else {
                 throw RailAPIError.invalidResponse
             }
-            cursor = last.addingTimeInterval(1)
+            // Re-read the cut-off timestamp in a smaller window. A second train
+            // leaving at the same time may have been omitted by the row cap.
+            let boundary = Date(timeIntervalSinceReferenceDate: floor(last.timeIntervalSinceReferenceDate))
+            let overlap = self.request(origin: origin, destination: destination, start: boundary, window: 1)
+            let overlapData = try await send(overlap, key: apiKey)
+            guard try DarwinDecoder.object(overlapData)["isTruncated"] as? Bool != true else {
+                throw RailAPIError.invalidResponse
+            }
+            results.append(overlapData)
+            cursor = boundary.addingTimeInterval(60)
         }
         return results
     }
@@ -193,20 +205,20 @@ struct NationalRailProvider: DepartureProviding {
         }
         guard let rid else { throw RailAPIError.unavailable }
         let data = try await serviceDetailsData(forRID: rid)
-        let decoded = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
         // Darwin returns HTTP 200 with JSON null for a valid but unknown RID.
-        if decoded is NSNull {
+        guard let report = try DarwinDecoder.ServiceDetails(data, rid: rid) else {
             return try await fallbackDetails(for: departure, rid: rid, destination: destination)
         }
-        guard let object = decoded as? [String: Any], object["rid"] as? String == rid,
-              let observed = DarwinDecoder.time(object["generatedAt"]) else { throw RailAPIError.invalidResponse }
+        let object = report.object
+        let observed = report.observedAt
         if DarwinDecoder.isWithdrawn(object) {
             return try await explained(DarwinDecoder.withdrawnDeparture(departure, service: object, observed: observed, rid: rid))
         }
-        guard let locations = object["locations"] as? [[String: Any]],
-              let boarding = locations.firstIndex(where: { $0["crs"] as? String == departure.origin.rawValue && DarwinDecoder.time($0["std"]) == departure.scheduled }),
+        guard let locations = report.locations,
+              let boarding = report.boardingIndex(at: departure.origin, scheduled: departure.scheduled),
               let result = DarwinDecoder.departure(service: object, locations: locations, boarding: boarding,
-                destination: destination, observed: observed, id: departure.id, hasCompleteRoute: true) else { throw RailAPIError.invalidResponse }
+                destination: destination, observed: observed, id: departure.id, hasCompleteRoute: true,
+                knownSkippedDestination: departure.status != .cancelled && departure.isCancelledAtDestination) else { throw RailAPIError.invalidResponse }
         return try await explained(result.mergingEarlierStops(from: departure))
     }
 

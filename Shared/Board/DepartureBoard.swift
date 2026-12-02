@@ -213,10 +213,11 @@ final class DepartureBoard {
         }
         if let tomorrowBoundary, tomorrowBoundary != self.settings.travelDayEnd(after: now) { resetTomorrow() }
         do {
-            let fresh = try await railProvider.snapshot(at: now, tomorrow: false, limit: upcomingLimit)
+            var fresh = try await railProvider.snapshot(at: now, tomorrow: false, limit: upcomingLimit)
             guard refreshID == requestID, !Task.isCancelled else { return }
-            snapshot = fresh
             let previous = Dictionary(uniqueKeysWithValues: recentServices.map { ($0.id, $0) })
+            fresh.departures = fresh.departures.map { $0.retainingScheduledDestination(from: previous[$0.id]) }
+            snapshot = fresh
             let updatedReports = fresh.reports.map { $0.retainingHistoricalReport(from: previous[$0.id]) }
             var seen = Set<String>()
             recentServices = (updatedReports + recentServices).filter {

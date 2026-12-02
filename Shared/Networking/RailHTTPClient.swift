@@ -14,6 +14,9 @@ struct RailHTTPClient: Sendable {
     }
 
     func load(_ request: URLRequest, key: String, lifetime: TimeInterval = 20) async throws -> Data {
+        #if RAIL_UI_TESTS
+        if BoardUITestFixtures.scenario != nil { return try await BoardUITestFixtures.shared.data(for: request) }
+        #endif
         guard !key.isEmpty, !key.contains("$(") else { throw RailAPIError.missingKey }
         var authenticated = request
         authenticated.setValue(key, forHTTPHeaderField: "x-apikey")

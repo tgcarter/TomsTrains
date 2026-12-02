@@ -32,7 +32,7 @@ struct LiveStationBoardView: View {
     }
 
     private var nextExpiry: Date? {
-        loadedPages.map(\.expiresAt).min()
+        ([displayedBoard].compactMap { $0 } + loadedPages).map(\.expiresAt).filter { $0 > now }.min()
     }
 
     private var visibleTrains: [LiveStationTrain] {
@@ -110,13 +110,8 @@ struct LiveStationBoardView: View {
                 guard !Task.isCancelled else { return }
                 updateBoardClock()
             }
-            .task(id: isVisible && scenePhase == .active ? request : nil) {
-                guard isVisible, scenePhase == .active, let request else { return }
-                while !Task.isCancelled {
-                    await refresh(request)
-                    do { try await Task.sleep(for: .seconds(30)) }
-                    catch { return }
-                }
+            .foregroundPolling(id: isVisible ? request : nil) { request in
+                await refresh(request)
             }
             .sheet(item: $selectedTrain) { train in
                 if let station {
@@ -143,6 +138,7 @@ struct LiveStationBoardView: View {
             Section {
                 Label(message, systemImage: "wifi.exclamationmark")
                     .font(.footnote).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("live-board-refresh-error")
                 if displayedBoard?.servicesUnavailable != false, let request {
                     Button("Try Again") { Task { await refresh(request) } }
                 }
@@ -158,6 +154,11 @@ struct LiveStationBoardView: View {
                 }
             }
             Section {
+                if !board.servicesUnavailable && !board.isFresh(at: now) {
+                    Label("Cached board · status may have changed", systemImage: "clock.arrow.circlepath")
+                        .font(.footnote).foregroundStyle(.orange)
+                        .accessibilityIdentifier("live-board-cached")
+                }
                 if board.servicesUnavailable {
                     ContentUnavailableView("Board Unavailable", systemImage: "tram")
                 } else {
@@ -290,6 +291,9 @@ private struct LiveStationTrainRow: View {
                 }
                 Spacer(minLength: 0)
                 OperatorLogo(name: train.operatorName, code: train.operatorCode)
+            }
+            if let notice = train.routeChangeLabel {
+                Text(notice).font(.caption).foregroundStyle(.orange)
             }
         }
         .trainBoardRowStyle(isPast: train.actual != nil)

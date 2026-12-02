@@ -130,6 +130,79 @@ final class NationalRailTests: XCTestCase {
         XCTAssertTrue(train.stops.contains { $0.crs == "SNO" })
     }
 
+    func testShortTurnKeepsScheduledDestinationOnLiveAndCommute() throws {
+        let payload = Self.board(serviceChanges: [
+            "std": "2026-09-22T15:55:00", "etd": "2026-09-22T15:55:00", "departureType": "Forecast",
+            "destination": [["crs": "PBO", "locationName": "Peterborough"]],
+            "currentDestinations": [["crs": "HIT", "locationName": "Hitchin"]],
+            "filterLocationCancelled": true,
+            "subsequentLocations": [["crs": "HIT", "locationName": "Hitchin", "sta": "2026-09-22T16:15:00"]]
+        ])
+        let live = try LiveStationBoardProvider.decode(payload, station: .stPancras, mode: .departures,
+            filter: .stNeots, now: now)
+        let train = try XCTUnwrap(live.trains.first)
+        XCTAssertEqual(train.headline, "To Peterborough")
+        XCTAssertEqual(train.routeChangeLabel, "Terminates at Hitchin · Not calling at St Neots")
+        XCTAssertEqual(train.status, .onTime)
+
+        let commute = try decode(payload)
+        XCTAssertEqual(commute.destination, "Peterborough")
+        XCTAssertEqual(commute.routeLabel, "St Pancras → St Neots")
+        XCTAssertEqual(commute.boardStatus, .disrupted("Not calling at St Neots"))
+        XCTAssertEqual(commute.terminationNotice, "Terminates at Hitchin")
+        XCTAssertNil(commute.expectedArrival)
+    }
+
+    func testSkippedStopKeepsTheTrainDestinationWithoutReportingAnEarlyTermination() throws {
+        let payload = Self.board(serviceChanges: [
+            "std": "2026-09-22T15:55:00", "etd": "2026-09-22T15:55:00", "departureType": "Forecast",
+            "destination": [["crs": "PBO", "locationName": "Peterborough"]],
+            "currentDestinations": [["crs": "PBO", "locationName": "Peterborough"]]
+        ], destinationChanges: ["isCancelled": true, "isPass": true, "serviceIsSupressed": true])
+        let live = try LiveStationBoardProvider.decode(payload, station: .stPancras, mode: .departures,
+            filter: .stNeots, now: now)
+        XCTAssertEqual(live.trains.first?.headline, "To Peterborough")
+        XCTAssertEqual(live.trains.first?.routeChangeLabel, "Not calling at St Neots")
+        XCTAssertEqual(try decode(payload).boardStatus, .disrupted("Not calling at St Neots"))
+        XCTAssertNil(try decode(payload).terminationNotice)
+    }
+
+    func testSparseShortTurnReportRetainsTheKnownDestination() async throws {
+        let scheduled = ["std": "2026-09-22T15:55:00", "etd": "2026-09-22T15:55:00", "departureType": "Forecast"]
+        let original = Self.board(serviceChanges: scheduled)
+        var changed: [String: Any] = scheduled
+        changed["destination"] = []
+        changed["currentDestinations"] = [["crs": "HIT", "locationName": "Hitchin"]]
+        changed["subsequentLocations"] = [["crs": "HIT", "locationName": "Hitchin", "sta": "2026-09-22T16:15:00"]]
+        changed["filterLocationCancelled"] = true
+        let short = Self.board(serviceChanges: changed, boardChanges: ["generatedAt": "2026-09-22T15:51:00+01:00"])
+        let later = now.addingTimeInterval(60)
+        let request = LiveBoardRequest(station: .stPancras, mode: .departures, filter: .stNeots)
+        var boardState = LiveBoardState()
+        for payload in [original, short] {
+            let id = boardState.beginRefresh(for: request)
+            let board = try LiveStationBoardProvider.decode(payload, station: request.station, mode: request.mode,
+                filter: request.filter, now: later)
+            boardState.receive(board, id: id)
+        }
+        XCTAssertEqual(boardState.board(for: request)?.trains.first?.headline, "To Peterborough")
+        XCTAssertEqual(boardState.board(for: request)?.trains.first?.routeChangeLabel,
+                       "Terminates at Hitchin · Not calling at St Neots")
+
+        let commute = try decode(short).retainingScheduledDestination(from: decode(original))
+        XCTAssertEqual(commute.destination, "Peterborough")
+        changed["filterLocationCancelled"] = nil // Full service details have no station filter.
+        let details = try Self.details(from: Self.board(serviceChanges: changed,
+            boardChanges: ["generatedAt": "2026-09-22T15:52:00+01:00"]))
+        let provider = NationalRailProvider(detailsKey: "details", transport: { request in
+            (details, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let refreshed = try await provider.serviceDetails(for: commute)
+        XCTAssertEqual(refreshed.destination, "Peterborough")
+        XCTAssertEqual(refreshed.boardStatus, .disrupted("Not calling at St Neots"))
+        XCTAssertEqual(refreshed.terminationNotice, "Terminates at Hitchin")
+    }
+
     func testLiveArrivalsIgnoreDepartureOnlyRowsAndHandleMidnightCallingPoints() async throws {
         let payload = Data("""
         {"crs":"STP","generatedAt":"2026-09-22T23:50:00+01:00","platformAvailable":true,"trainServices":[
@@ -357,7 +430,7 @@ final class NationalRailTests: XCTestCase {
     func testActualDarwinFieldsAndPlatformsAtAllStops() throws {
         let train = try decode(Self.board())
         XCTAssertEqual(train.serviceRID, "202609220001")
-        XCTAssertEqual(train.id, "STP-202609220001")
+        XCTAssertEqual(train.id, BoardingCall(serviceID: "202609220001", station: .stPancras, scheduled: train.scheduled).id)
         XCTAssertEqual(train.platform, "B")
         XCTAssertEqual(train.status, .delayed(minutes: 3))
         XCTAssertEqual(train.journeyStatus, .delayed(minutes: 2))
@@ -748,6 +821,30 @@ final class NationalRailTests: XCTestCase {
         XCTAssertEqual(result.map(\.serviceRID), ["202609220001", "202609220002"])
     }
 
+    func testTruncatedBoardRecoversAnotherTrainAtTheCutoffTimestamp() async throws {
+        let start = date("2026-09-22T15:00:00")
+        let serviceTime = "2026-09-22T15:00:00"
+        let original = try DarwinDecoder.object(Self.board(rid: "shown", serviceChanges: ["std": serviceTime]))
+        let other = try DarwinDecoder.object(Self.board(rid: "missed", serviceChanges: ["std": serviceTime]))
+        let shown = try XCTUnwrap(original["trainServices"] as? [[String: Any]])
+        let missed = try XCTUnwrap(other["trainServices"] as? [[String: Any]])
+        let first = Self.board(boardChanges: ["isTruncated": true, "trainServices": shown])
+        let overlap = Self.board(boardChanges: ["trainServices": shown + missed])
+        let remainder = Self.board(boardChanges: ["trainServices": []])
+        let provider = NationalRailProvider(apiKey: "fixture", transport: { request in
+            let url = try XCTUnwrap(request.url)
+            let window = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first { $0.name == "timeWindow" }?.value
+            let data = url.lastPathComponent != "20260922T150000" ? remainder : (window == "1" ? overlap : first)
+            return (data, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let pages = try await provider.stationBoardData(origin: .stPancras, destination: nil,
+                                                        start: start.addingTimeInterval(0.5), window: 60)
+        let reports = try pages.flatMap { try DarwinDecoder.decode($0, origin: .stPancras, destination: .stNeots, now: start).departures }
+        XCTAssertEqual(Set(reports.compactMap(\.serviceRID)), ["shown", "missed"])
+        XCTAssertEqual(pages.count, 3)
+    }
+
     private actor RequestCount {
         var value = 0
         func increment() { value += 1 }
@@ -949,6 +1046,25 @@ final class NationalRailTests: XCTestCase {
         XCTAssertEqual(result.departures.first?.callingAt, [.stNeots])
     }
 
+    func testUsableDestinationTakesPrecedenceOverAnEarlierCancelledCall() async throws {
+        let huntingdon = Station(rawValue: "HUN")!
+        let settings = RouteSettings(starts: [.stPancras], ends: [.stNeots, huntingdon],
+                                     manualReversed: false, manualUntil: now.addingTimeInterval(86400))
+        let payload = Self.board(serviceChanges: ["std": "2026-09-22T16:00:00", "departureType": "Forecast",
+                                                  "etd": "2026-09-22T16:00:00", "subsequentLocations": [
+            ["crs": "SNO", "sta": "2026-09-22T16:42:00", "isCancelled": true],
+            ["crs": "HUN", "sta": "2026-09-22T16:50:00", "eta": "2026-09-22T16:53:00", "arrivalType": "Forecast"]
+        ]])
+        let provider = NationalRailProvider(settings: settings, apiKey: "fixture", transport: { request in
+            (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let snapshot = try await provider.snapshot(at: now, tomorrow: false, limit: 1)
+        XCTAssertEqual(snapshot.departures.map(\.callingAt), [[huntingdon]])
+        let cancelled = try decode(payload)
+        XCTAssertEqual(cancelled.status, .onTime)
+        XCTAssertEqual(cancelled.boardStatus, .disrupted("Not calling at St Neots"))
+    }
+
     func testFasterArrivalInLaterWindowIsNotOmitted() async throws {
         var board = try JSONSerialization.jsonObject(with: Self.board()) as! [String: Any]
         board["trainServices"] = try (0..<8).flatMap { index -> [[String: Any]] in
@@ -1105,7 +1221,11 @@ final class NationalRailTests: XCTestCase {
         let final = corrected.mergingEarlierStops(from: merged)
         XCTAssertTrue(final.routeStops!.first!.isCancelled)
         XCTAssertEqual(final.routeStops?.count, corrected.routeStops?.count)
+        shorter.id = "legacy-display-id"
+        XCTAssertEqual(TrackedJourney(departure: shorter).accepting(merged).id, "legacy-display-id")
+        XCTAssertEqual(shorter.mergingEarlierStops(from: original).routeStops?.map(\.crs), original.routeStops?.map(\.crs))
         shorter.id = "another-train"
+        shorter.serviceRID = "another-rid"
         XCTAssertEqual(shorter.mergingEarlierStops(from: original), shorter)
     }
 

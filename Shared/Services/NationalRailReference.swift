@@ -34,15 +34,11 @@ struct NationalRailReference: Sendable {
     }
 
     func explaining(_ departures: [Departure]) async throws -> [Departure] {
-        guard departures.contains(where: { $0.delayReasonCode != nil || $0.cancellationReasonCode != nil }) else { return departures }
+        guard departures.contains(where: { $0.reasonReport.code != nil && $0.reasonReport.text == nil }) else { return departures }
         let reasons = try await reasons()
         return departures.map { departure in
             var result = departure
-            let cancelled = departure.isCancelledAtDestination
-            let code = cancelled ? departure.cancellationReasonCode : departure.delayReasonCode
-            if let code, let text = reasons[code]?.explanation(isCancelled: cancelled) {
-                result.disruptionReason = text
-            }
+            result.reasonReport = departure.reasonReport.explaining(using: reasons)
             return result
         }
     }
@@ -72,5 +68,14 @@ struct NationalRailReference: Sendable {
     private func load(_ path: String) async throws -> Data {
         return try await client.load(URLRequest(url: Self.baseURL.appendingPathComponent(path), timeoutInterval: 20),
             key: apiKey, lifetime: 86400)
+    }
+}
+
+extension DisruptionReason {
+    func explaining(using reasons: [Int: NationalRailReference.Reason]) -> Self {
+        guard text == nil, let code else { return self }
+        var reason = self
+        reason.text = reasons[code]?.explanation(isCancelled: isCancellation)
+        return reason
     }
 }

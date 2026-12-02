@@ -27,6 +27,7 @@ struct BoardLoadingRows: View {
         }
         .padding(.vertical, 12)
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("board-loading")
     }
 }
 

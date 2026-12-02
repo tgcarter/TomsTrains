@@ -12,6 +12,7 @@ struct ServiceSummaryView: View {
     private let position: String?
     private let status: ServiceStatus
     private let statusLabel: String
+    private let routeChange: String?
     private let reason: String?
     private let departure: Event?
     private let arrival: Event?
@@ -30,6 +31,7 @@ struct ServiceSummaryView: View {
         position = summary.position
         status = arrivalInferred ? .onTime : summary.status
         statusLabel = arrivalInferred ? "Arrived" : summary.status.label
+        routeChange = service.terminationNotice
         reason = summary.showsStatusPanel ? summary.reason : nil
         departure = Event(scheduled: service.scheduled, actual: summary.actualDeparture, expected: summary.expectedDeparture)
         arrival = Event(scheduled: service.scheduledArrival, actual: service.isCancelledAtDestination ? nil : service.actualArrival,
@@ -48,6 +50,7 @@ struct ServiceSummaryView: View {
         position = train.position?.label
         status = train.status
         statusLabel = train.statusLabel(for: mode)
+        routeChange = train.routeChangeLabel
         reason = train.reason
         let event = Event(scheduled: train.scheduled, actual: train.actual, expected: train.expected)
         departure = mode == .departures ? event : nil
@@ -66,6 +69,9 @@ struct ServiceSummaryView: View {
                 Text(title).font(.title2.bold())
                 if let station {
                     Text(station).font(.subheadline).foregroundStyle(.secondary)
+                }
+                if let routeChange {
+                    Text(routeChange).font(.subheadline).foregroundStyle(.orange)
                 }
                 if let position {
                     Text(position).font(.subheadline).foregroundStyle(.secondary)

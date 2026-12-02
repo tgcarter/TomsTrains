@@ -3,7 +3,6 @@ import SwiftUI
 struct TfLStatusView: View {
     let isVisible: Bool
 
-    @Environment(\.scenePhase) private var scenePhase
     @State private var lines: [TfLLine] = []
     @State private var updatedAt: Date?
     @State private var failed = false
@@ -65,13 +64,8 @@ struct TfLStatusView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
             .refreshable { await refreshManually() }
-            .task(id: isVisible && scenePhase == .active) {
-                guard isVisible, scenePhase == .active else { return }
-                while !Task.isCancelled {
-                    await refresh()
-                    do { try await Task.sleep(for: .seconds(60)) }
-                    catch { return }
-                }
+            .foregroundPolling(id: isVisible ? true : nil, interval: { 60 }) { _ in
+                await refresh()
             }
         }
     }

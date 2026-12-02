@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct DepartureBoardView: View {
-    @Environment(\.scenePhase) private var scenePhase
     @State private var board = DepartureBoard()
     @Binding var settings: RouteSettings
     let tracker: TrainTracker
@@ -176,7 +175,8 @@ struct DepartureBoardView: View {
 
             .refreshable { await refresh(resetPagination: true) }
             .sheet(item: $selectedDeparture) { departure in
-                DepartureDetailView(departure: tracker.journeys.first(where: { $0.id == departure.id })?.departure ?? board.snapshot?.departures.first(where: { $0.id == departure.id }) ?? departure, tracker: tracker)
+                DepartureDetailView(departure: board.snapshot?.departures.first(where: { $0.matchesJourney(departure) }) ?? departure,
+                    tracker: tracker)
             }
             .sheet(item: $selectedNotice) { StationNoticeSheet(notice: $0) }
             .onChange(of: settings) { previous, updated in
@@ -186,14 +186,10 @@ struct DepartureBoardView: View {
                     board.errorMessage = nil
                 }
             }
-            .task(id: RefreshTrigger(active: scenePhase == .active && isVisible, settings: settings)) {
-                guard scenePhase == .active, isVisible else { return }
+            .foregroundPolling(id: isVisible ? settings : nil, interval: {
+                max(0.1, min(30, settings.nextTransition(after: Date()).timeIntervalSinceNow))
+            }) { _ in
                 await refresh()
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(max(0.1, min(30, settings.nextTransition(after: Date()).timeIntervalSinceNow)))) }
-                    catch { return }
-                    await refresh()
-                }
             }
         }
     }
@@ -206,7 +202,8 @@ struct DepartureBoardView: View {
         tracker.pruneExpired(settings: settings)
         await board.refresh(settings: settings, resetPagination: resetPagination)
         guard !Task.isCancelled else { return }
-        for departure in (board.snapshot?.reports ?? []) + board.visibleEarlier { tracker.receive(departure) }
+        let liveReports = board.snapshot?.isFresh(at: Date(), settings: settings) == true ? board.snapshot?.reports ?? [] : []
+        for departure in liveReports + board.visibleEarlier { tracker.receive(departure) }
         if resetPagination {
             await tracker.refresh()
             await tracker.autoTrack(at: Date())
@@ -230,10 +227,6 @@ struct DepartureBoardView: View {
         }
     }
 
-    private struct RefreshTrigger: Equatable {
-        let active: Bool
-        let settings: RouteSettings
-    }
 }
 
 

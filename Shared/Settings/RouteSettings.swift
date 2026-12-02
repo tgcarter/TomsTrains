@@ -60,32 +60,48 @@ struct RouteSettings: Codable, Equatable, Sendable {
     }
     func isReversed(at date: Date) -> Bool {
         if let manualReversed, let manualUntil, date < manualUntil { return manualReversed }
-        let parts = JourneyDirection.londonCalendar.dateComponents([.hour, .minute], from: date)
-        let minute = parts.hour! * 60 + parts.minute!
-        return swapMinutes > resetMinutes ? (minute >= swapMinutes || minute < resetMinutes)
-            : (minute >= swapMinutes && minute < resetMinutes)
+        let swap = lastTransition(at: date, minutes: swapMinutes)
+        let reset = travelDayStart(at: date)
+        return swap > reset || (swap == reset && swapMinutes > resetMinutes)
     }
     func selection(at date: Date) -> RouteSelection {
         isReversed(at: date) ? RouteSelection(starts: ends, ends: starts) : RouteSelection(starts: starts, ends: ends)
     }
     func travelDayStart(at date: Date) -> Date {
-        JourneyDirection.londonCalendar.nextDate(after: date.addingTimeInterval(1),
-            matching: DateComponents(hour: resetMinutes / 60, minute: resetMinutes % 60),
-            matchingPolicy: .nextTime, direction: .backward)!
+        lastTransition(at: date, minutes: resetMinutes)
     }
 
     /// The app's travel day ends at the configured overnight reset, in London time.
     func travelDayEnd(after date: Date) -> Date {
-        JourneyDirection.londonCalendar.nextDate(after: date,
-            matching: DateComponents(hour: resetMinutes / 60, minute: resetMinutes % 60),
-            matchingPolicy: .nextTime)!
+        nextTransition(after: date, minutes: resetMinutes)
     }
 
     func nextTransition(after date: Date) -> Date {
+        min(travelDayEnd(after: date), nextTransition(after: date, minutes: swapMinutes))
+    }
+
+    private func lastTransition(at date: Date, minutes: Int) -> Date {
         let calendar = JourneyDirection.londonCalendar
-        let reset = calendar.nextDate(after: date, matching: DateComponents(hour: resetMinutes / 60, minute: resetMinutes % 60), matchingPolicy: .nextTime)!
-        let swap = calendar.nextDate(after: date, matching: DateComponents(hour: swapMinutes / 60, minute: swapMinutes % 60), matchingPolicy: .nextTime)!
-        return min(reset, swap)
+        let day = calendar.startOfDay(for: date)
+        let today = transition(on: day, minutes: minutes, calendar: calendar)
+        if today <= date { return today }
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: day)!
+        return transition(on: yesterday, minutes: minutes, calendar: calendar)
+    }
+
+    private func nextTransition(after date: Date, minutes: Int) -> Date {
+        let calendar = JourneyDirection.londonCalendar
+        let day = calendar.startOfDay(for: date)
+        let today = transition(on: day, minutes: minutes, calendar: calendar)
+        if today > date { return today }
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: day)!
+        return transition(on: tomorrow, minutes: minutes, calendar: calendar)
+    }
+
+    private func transition(on day: Date, minutes: Int, calendar: Calendar) -> Date {
+        calendar.nextDate(after: day.addingTimeInterval(-1),
+            matching: DateComponents(hour: minutes / 60, minute: minutes % 60, second: 0),
+            matchingPolicy: .nextTime, repeatedTimePolicy: .first)!
     }
     mutating func reverse(at date: Date) {
         if isManual(at: date) {
@@ -100,7 +116,13 @@ struct RouteSettings: Codable, Equatable, Sendable {
 
     static let groupID = "group.uk.co.thomascarter.TomsTrains"
     static let storageKey = "routeSettings.v1"
-    static var defaults: UserDefaults { UserDefaults(suiteName: groupID) ?? .standard }
+    static var defaults: UserDefaults {
+        #if RAIL_UI_TESTS
+        return .standard
+        #else
+        return UserDefaults(suiteName: groupID) ?? .standard
+        #endif
+    }
     static func load(from defaults: UserDefaults = Self.defaults) -> Self {
         guard let data = defaults.data(forKey: storageKey),
               let value = try? JSONDecoder().decode(Self.self, from: data), value.isValid else { return Self() }

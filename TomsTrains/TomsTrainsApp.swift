@@ -2,15 +2,28 @@ import SwiftUI
 
 @main
 struct TomsTrainsApp: App {
+    #if RAIL_UI_TESTS
+    init() { BoardUITestFixtures.configure() }
+    #endif
+
     var body: some Scene {
-        WindowGroup { MainTabs() }
+        WindowGroup {
+            #if RAIL_UI_TESTS
+            if BoardUITestFixtures.scenario == .accessibility {
+                MainTabs().environment(\.dynamicTypeSize, .accessibility5)
+            } else {
+                MainTabs()
+            }
+            #else
+            MainTabs()
+            #endif
+        }
     }
 }
 
 private struct MainTabs: View {
     private enum Page { case commute, live, plan, tfl, settings }
 
-    @Environment(\.scenePhase) private var scenePhase
     @State private var selection = Page.commute
     @State private var settings = RouteSettings.load()
     @State private var tracker = TrainTracker()
@@ -40,16 +53,12 @@ private struct MainTabs: View {
             updated.save()
             tracker.pruneExpired(settings: updated)
         }
-        .task(id: scenePhase) {
-            guard scenePhase == .active else { return }
-            while !Task.isCancelled {
-                tracker.pruneExpired(settings: settings)
-                await tracker.refresh()
-                await tracker.autoTrack(at: Date())
-                let secondsUntilReset = settings.travelDayEnd(after: Date()).timeIntervalSinceNow
-                do { try await Task.sleep(for: .seconds(max(0.1, min(30, secondsUntilReset)))) }
-                catch { return }
-            }
+        .foregroundPolling(id: true, interval: {
+            max(0.1, min(30, settings.travelDayEnd(after: Date()).timeIntervalSinceNow))
+        }) { _ in
+            tracker.pruneExpired(settings: settings)
+            await tracker.refresh()
+            await tracker.autoTrack(at: Date())
         }
     }
 }

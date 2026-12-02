@@ -3,7 +3,7 @@ import Foundation
 struct Departure: Identifiable, Equatable, Codable, Sendable {
     var id: String
     let origin: Station
-    let destination: String
+    var destination: String
     let callingAt: [Station]
     let scheduled: Date
     var status: ServiceStatus
@@ -28,13 +28,22 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
         let scheduledDeparture: Date?
     }
     var serviceOrigin: ServiceOrigin? = nil
+    var destinationReport: ServiceDestination? = nil
+
+    var terminationNotice: String? { status == .cancelled ? nil : destinationReport?.terminationNotice }
+
+    var boardingCall: BoardingCall { BoardingCall(serviceID: serviceRID ?? id, station: origin, scheduled: scheduled) }
+
+    func matchesJourney(_ other: Departure) -> Bool {
+        guard origin == other.origin, scheduled == other.scheduled, callingAt == other.callingAt else { return false }
+        if serviceRID != nil, other.serviceRID != nil { return boardingCall == other.boardingCall }
+        return id == other.id
+    }
 
     /// Keep the newest report authoritative, retaining earlier calls omitted by
     /// a shorter board/details response. Never carry history between journeys.
     func mergingEarlierStops(from previous: Departure) -> Departure {
-        guard id == previous.id, origin == previous.origin, scheduled == previous.scheduled,
-              callingAt == previous.callingAt,
-              serviceRID == nil || previous.serviceRID == nil || serviceRID == previous.serviceRID else { return self }
+        guard matchesJourney(previous) else { return self }
         if (previous.observedAt ?? .distantPast) > (observedAt ?? .distantPast) {
             return previous.mergingEarlierStops(from: self)
         }
@@ -82,14 +91,27 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
 
     var departureStatus: ServiceStatus {
         guard status != .cancelled, let actual = actualDeparture else { return status }
-        let minutes = Int((actual.timeIntervalSince(scheduled) / 60).rounded())
-        return minutes > 0 ? .delayed(minutes: minutes) : (minutes < 0 ? .early(minutes: -minutes) : .onTime)
+        return .timing(scheduled: scheduled, reported: actual)
+    }
+
+    var boardStatus: ServiceStatus { isCancelledAtDestination ? journeyStatus : status }
+
+    var reasonReport: DisruptionReason {
+        get {
+            let cancelled = isCancelledAtDestination
+            return DisruptionReason(code: cancelled ? cancellationReasonCode : delayReasonCode,
+                                    text: disruptionReason, status: cancelled ? .cancelled : boardStatus)
+        }
+        set {
+            if newValue.isCancellation { cancellationReasonCode = newValue.code }
+            else { delayReasonCode = newValue.code }
+            disruptionReason = newValue.text
+        }
     }
 
     /// Retain previously reported boarding data when a historical refresh omits it.
     func retainingHistoricalReport(from previous: Departure?) -> Departure {
-        guard let previous, previous.id == id, previous.origin == origin,
-              previous.scheduled == scheduled, previous.callingAt == callingAt else { return self }
+        guard let previous, matchesJourney(previous) else { return self }
         var result = self
         if (previous.observedAt ?? .distantPast) > (observedAt ?? .distantPast) { return previous.retainingHistoricalReport(from: self) }
         if result.serviceRID == nil, result.platform?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
@@ -104,6 +126,17 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
                 result.routeStops?[index].actual = actual
             }
         }
+        result.reasonReport = reasonReport.retaining(from: previous.reasonReport)
+        return result.retainingScheduledDestination(from: previous)
+    }
+
+    func retainingScheduledDestination(from previous: Departure?) -> Departure {
+        guard let previous, boardingCall == previous.boardingCall else { return self }
+        var result = self
+        if let report = destinationReport?.retainingSchedule(from: previous.destinationReport) {
+            result.destinationReport = report
+            result.destination = report.name ?? result.destination
+        }
         return result
     }
 
@@ -115,10 +148,7 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
             return .disrupted("Not calling at \(callingAt.first?.shortName ?? destination)")
         }
         if let scheduledArrival, let arrival = actualArrival ?? expectedArrival {
-            let minutes = Int((arrival.timeIntervalSince(scheduledArrival) / 60).rounded())
-            if minutes > 0 { return .delayed(minutes: minutes) }
-            if minutes < 0 { return .early(minutes: -minutes) }
-            return .onTime
+            return .timing(scheduled: scheduledArrival, reported: arrival)
         }
         if let arrivalStatus, !arrivalStatus.isEmpty {
             if arrivalStatus == "Delayed" { return .delayedWithoutEstimate }
@@ -191,7 +221,7 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
 
     static func board(from services: [Departure], at date: Date, limit: Int = defaultBoardLimit, selection: RouteSelection? = nil) -> [Departure] {
         let route = selection ?? RouteSettings().selection(at: date)
-        let matching = services.filter { route.includes($0) && $0.isUpcoming(at: date) }
+        let matching = preferredCalls(in: services.filter(route.includes)).filter { $0.isUpcoming(at: date) }
         var ordered = matching.filter { !$0.isCancelledAtDestination }.sorted {
             if $0.arrivalSortPriority != $1.arrivalSortPriority {
                 return $0.arrivalSortPriority < $1.arrivalSortPriority
@@ -227,21 +257,62 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
     private var arrivalSortPriority: Int {
         return expectedArrival == nil ? 1 : 0
     }
+
+    private static func preferredCalls(in services: [Departure]) -> [Departure] {
+        Dictionary(grouping: services, by: \.boardingCall).values.compactMap { calls in
+            let destinations = Dictionary(grouping: calls, by: \.callingAt).values.compactMap { reports in
+                reports.reduce(nil as Departure?) { best, report in report.retainingHistoricalReport(from: best) }
+            }
+            return destinations.min {
+                if $0.isCancelledAtDestination != $1.isCancelledAtDestination { return !$0.isCancelledAtDestination }
+                if $0.arrivalSortPriority != $1.arrivalSortPriority { return $0.arrivalSortPriority < $1.arrivalSortPriority }
+                if $0.arrivalSortTime != $1.arrivalSortTime { return $0.arrivalSortTime < $1.arrivalSortTime }
+                return ($0.callingAt.first?.rawValue ?? "") < ($1.callingAt.first?.rawValue ?? "")
+            }
+        }
+    }
 }
 
 
 extension Departure {
     static func earlier(from services: [Departure], at date: Date, selection: RouteSelection, since: Date? = nil,
                         missingFromUpcoming: Set<String> = []) -> [Departure] {
-        var seen = Set<String>()
-        return services.filter { service in
-            guard selection.includes(service), service.scheduled >= (since ?? date.addingTimeInterval(-7200)) else { return false }
+        return preferredCalls(in: services.filter(selection.includes)).filter { service in
+            guard service.scheduled >= (since ?? date.addingTimeInterval(-7200)) else { return false }
             // History and upcoming must use the same departure boundary.
             return !service.isUpcoming(at: date) || (missingFromUpcoming.contains(service.id)
                 && (service.expected ?? service.scheduled).addingTimeInterval(60) <= date)
         }.sorted {
             if $0.scheduled != $1.scheduled { return $0.scheduled < $1.scheduled }
-            return ($0.expectedArrival ?? .distantFuture) < ($1.expectedArrival ?? .distantFuture)
-        }.filter { seen.insert($0.id).inserted }
+            if $0.arrivalSortTime != $1.arrivalSortTime { return $0.arrivalSortTime < $1.arrivalSortTime }
+            return $0.id < $1.id
+        }
+    }
+}
+
+struct BoardingCall: Hashable {
+    let serviceID: String
+    let station: Station
+    let scheduled: Date
+
+    var id: String { "\(station.rawValue)-\(serviceID)-\(scheduled.timeIntervalSinceReferenceDate)" }
+}
+
+struct ServiceDestination: Codable, Equatable, Sendable {
+    var scheduled: String?
+    let current: String?
+    let lastCall: String?
+
+    var name: String? { scheduled ?? current ?? lastCall }
+
+    var terminationNotice: String? {
+        guard let scheduled, let current, scheduled != current else { return nil }
+        return "Terminates at \(current)"
+    }
+
+    func retainingSchedule(from previous: Self?) -> Self {
+        var result = self
+        result.scheduled = scheduled ?? previous?.scheduled
+        return result
     }
 }

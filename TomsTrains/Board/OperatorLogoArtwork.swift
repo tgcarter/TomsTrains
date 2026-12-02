@@ -183,18 +183,11 @@ struct OperatorLogo: View {
             .padding(2 * scale)
             .background(lightBackground && colorScheme == .light ? .white : .clear, in: RoundedRectangle(cornerRadius: 3))
             .frame(width: 104 * scale, height: height, alignment: .trailing)
-            .accessibilityLabel(operatorCode == "LM" ? "London Northwestern Railway and West Midlands Railway" : name)
+            .accessibilityLabel(RailOperator.displayName(code: operatorCode, fallback: name))
     }
 
     private var operatorCode: String? {
-        let fallback = [
-            "Great Northern": "GN",
-            "Thameslink": "TL",
-            "LNR & WMR": "LM",
-            "West Midlands Trains": "LM",
-            "WM Trains": "LM"
-        ]
-        return (code ?? fallback[name])?.uppercased()
+        RailOperator.code(code, name: name)
     }
 
 }

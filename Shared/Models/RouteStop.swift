@@ -64,10 +64,7 @@ struct RouteStop: Identifiable, Equatable, Codable, Sendable {
             if estimate == "Delayed" { return .delayedWithoutEstimate }
             return estimate.map { .disrupted($0) } ?? .unknown
         }
-        let minutes = Int((time.timeIntervalSince(baseline) / 60).rounded())
-        if minutes > 0 { return .delayed(minutes: minutes) }
-        if minutes < 0 { return .early(minutes: -minutes) }
-        return .onTime
+        return .timing(scheduled: baseline, reported: time)
     }
 
     var timingBaseline: Date? {

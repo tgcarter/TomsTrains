@@ -7,9 +7,7 @@ struct DelayRepayLink: Identifiable, Sendable {
     var id: URL { url }
 }
 
-enum DelayRepay {
-    // National Rail's operator compensation directory provides the individual claim URLs.
-    static let directory = URL(string: "https://www.nationalrail.co.uk/help-and-assistance/compensation-and-refunds/")!
+enum RailOperator {
     private static let operators: [String: (name: String, url: String)] = [
         "AW": ("Transport for Wales", "https://delayrepay.trc.cymru/"),
         "CC": ("c2c", "https://www.c2c-online.co.uk/help-feedback/delay-repay/"),
@@ -44,33 +42,61 @@ enum DelayRepay {
         "XR": ("Elizabeth line", "https://tfl.gov.uk/fares/refunds-and-replacements/overground-and-elizabeth-line-delays")
     ]
 
-    static func links(for departure: Departure) -> [DelayRepayLink] {
-        let name = departure.operatorName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let code = departure.operatorCode?.uppercased()
-        let matchingName = operators.first { $0.value.name.lowercased() == name }?.key
-        let codes: [String]
+    private static let jointName = "London Northwestern Railway and West Midlands Railway"
+
+    static func code(_ rawCode: String?, name: String?, route: String? = nil) -> String? {
+        let normalized = rawCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+        // The GB timetable prefixes National Rail agency codes with an equals sign.
+        let code = normalized.hasPrefix("=") ? String(normalized.dropFirst()) : normalized
+        let namedCode = self.code(for: name)
         switch code {
+        case "": return namedCode
+        case "LF": return "LD"
         case "LM":
-            if let matchingName, ["LN", "WM"].contains(matchingName) {
-                codes = [matchingName]
-            } else {
-                codes = ["LN", "WM"]
+            switch route?.uppercased() {
+            case "LNR": return "LN"
+            case "WMR": return "WM"
+            default: return namedCode == "LN" || namedCode == "WM" ? namedCode : "LM"
             }
-        case "IL": codes = ["SW"]
-        case "LF": codes = ["LD"]
-        case let code? where operators[code] != nil: codes = [code]
-        default:
-            if let matchingName {
-                codes = [matchingName]
-            } else if ["wm trains", "west midlands trains", "lnr & wmr"].contains(name) {
-                codes = ["LN", "WM"]
-            } else {
-                codes = []
-            }
+        default: return code
         }
+    }
+
+    static func displayName(code: String?, fallback: String) -> String {
+        switch code {
+        case "LM": return jointName
+        case "LN", "WM": return code.flatMap { operators[$0]?.name } ?? fallback
+        default: return fallback
+        }
+    }
+
+    private static func code(for name: String?) -> String? {
+        let name = name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["wm trains", "west midlands trains", "lnr & wmr", jointName.lowercased()].contains(name ?? "") { return "LM" }
+        return operators.first { $0.value.name.lowercased() == name }?.key
+    }
+
+    static func claimLinks(code: String?, name: String) -> [DelayRepayLink] {
+        let resolved = self.code(code, name: name)
+        let claimCode: String? = switch resolved {
+        case "IL": "SW"
+        case "LM": "LM"
+        case let code? where operators[code] != nil: code
+        default: self.code(for: name)
+        }
+        let codes = claimCode == "LM" ? ["LN", "WM"] : [claimCode].compactMap { $0 }
         return codes.compactMap { code in
             guard let operatorPage = operators[code], let url = URL(string: operatorPage.url) else { return nil }
             return DelayRepayLink(title: "Claim with \(operatorPage.name)", url: url)
         }
+    }
+}
+
+enum DelayRepay {
+    // National Rail's operator compensation directory provides the individual claim URLs.
+    static let directory = URL(string: "https://www.nationalrail.co.uk/help-and-assistance/compensation-and-refunds/")!
+
+    static func links(for departure: Departure) -> [DelayRepayLink] {
+        RailOperator.claimLinks(code: departure.operatorCode, name: departure.operatorName)
     }
 }

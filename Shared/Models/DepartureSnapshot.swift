@@ -2,7 +2,7 @@ import Foundation
 
 struct DepartureSnapshot: Codable, Sendable {
     let fetchedAt: Date
-    let departures: [Departure]
+    var departures: [Departure]
     var notices: [String] = []
     var stationNotices: [StationNotice]? = nil
     var routeKey: String? = nil

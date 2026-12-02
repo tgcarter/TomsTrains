@@ -12,6 +12,7 @@ struct StationPicker: View {
     var hiddenStation: Station?
     var clearSelection: (() -> Void)?
     var guidance: String?
+    var supportedStationCodes: Set<String>?
 
     @Environment(\.dismiss) private var dismiss
     @State private var draft: String?
@@ -20,7 +21,7 @@ struct StationPicker: View {
     var body: some View {
         List {
             StationSearch(draft: $draft, directory: directory, hiddenStation: hiddenStation,
-                          selection: dismissingSelection) { choose in
+                          supportedStationCodes: supportedStationCodes, selection: dismissingSelection) { choose in
                 if let clearSelection {
                     Section {
                         Button {
@@ -71,6 +72,7 @@ struct StationSearch<IdleContent: View>: View {
     var clearSelection: (() -> Void)?
     var hiddenStation: Station?
     var isActive = true
+    var supportedStationCodes: Set<String>?
     let selection: StationSelection
     @ViewBuilder let idle: (@escaping (Station) -> Void) -> IdleContent
 
@@ -194,18 +196,19 @@ struct StationSearch<IdleContent: View>: View {
                     selected.wrappedValue.removeAll { $0 == station }
                 }
         default:
-            let unavailable = isExcluded(station)
+            let reason = unavailabilityReason(for: station)
             Button { choose(station) } label: {
-                StationResultLabel(station: station, isExcluded: unavailable)
+                StationResultLabel(station: station, unavailabilityReason: reason)
             }
             .buttonStyle(.plain)
-            .disabled(unavailable)
+            .disabled(reason != nil)
         }
     }
 
-    private func isExcluded(_ station: Station) -> Bool {
-        guard case .multiple(_, let excluded) = selection else { return false }
-        return excluded.contains(station)
+    private func unavailabilityReason(for station: Station) -> LocalizedStringKey? {
+        if supportedStationCodes?.contains(station.rawValue) == false { return "Unavailable in the current timetable" }
+        if case .multiple(_, let excluded) = selection, excluded.contains(station) { return "Selected at the other end" }
+        return nil
     }
 
     private func submitSearch() {
@@ -217,13 +220,14 @@ struct StationSearch<IdleContent: View>: View {
     }
 
     private func choose(_ station: Station) {
+        guard unavailabilityReason(for: station) == nil else { return }
         switch selection {
         case .single(let select):
             draft = nil
             fieldFocused = false
             select(station)
-        case .multiple(let selected, let excluded):
-            guard !selected.wrappedValue.contains(station), !excluded.contains(station) else { return }
+        case .multiple(let selected, _):
+            guard !selected.wrappedValue.contains(station) else { return }
             selected.wrappedValue.append(station)
         }
     }
@@ -250,14 +254,14 @@ final class StationSearchDirectory {
 struct StationResultLabel: View {
     let station: Station
     var isSelected = false
-    var isExcluded = false
+    var unavailabilityReason: LocalizedStringKey?
 
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(station.name).foregroundStyle(isExcluded ? .secondary : .primary)
-                if isExcluded {
-                    Text("Selected at the other end").font(.caption).foregroundStyle(.secondary)
+                Text(station.name).foregroundStyle(unavailabilityReason != nil ? .secondary : .primary)
+                if let unavailabilityReason {
+                    Text(unavailabilityReason).font(.caption).foregroundStyle(.secondary)
                 }
             }
             Spacer()

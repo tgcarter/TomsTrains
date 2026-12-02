@@ -8,6 +8,7 @@ final class TrainTracker {
     private let clock: @Sendable () -> Date
     private var routeSettings: RouteSettings
     private var refreshing = false
+    private var refreshingJourneys: Set<String> = []
     private(set) var journeys: [TrackedJourney]
     private var archivedJourneys: [TrackedJourney]
     var previouslyTracked: [TrackedJourney] {
@@ -36,12 +37,11 @@ final class TrainTracker {
         pruneExpired()
     }
 
-    private func matches(_ existing: Departure, _ update: Departure) -> Bool {
-        existing.id == update.id || (existing.serviceRID != nil && existing.serviceRID == update.serviceRID
-            && existing.origin == update.origin && existing.scheduled == update.scheduled && existing.callingAt == update.callingAt)
+    func journey(for departure: Departure) -> TrackedJourney? {
+        journeys.first { $0.departure.matchesJourney(departure) }
     }
 
-    func contains(_ departure: Departure) -> Bool { journeys.contains { matches($0.departure, departure) } }
+    func contains(_ departure: Departure) -> Bool { journey(for: departure) != nil }
 
     func pruneExpired(settings: RouteSettings? = nil) {
         if let settings { routeSettings = settings }
@@ -72,17 +72,17 @@ final class TrainTracker {
     }
 
     private func startTracking(_ departure: Departure) {
-        archivedJourneys.removeAll { matches($0.departure, departure) }
+        archivedJourneys.removeAll { $0.departure.matchesJourney(departure) }
         journeys.append(TrackedJourney(departure: departure))
         journeys.sort { $0.departure.scheduled < $1.departure.scheduled }
         save()
     }
 
     func removeFromHistory(_ departure: Departure) {
-        let removed = journeys.filter { matches($0.departure, departure) }
+        let removed = journeys.filter { $0.departure.matchesJourney(departure) }
         if !removed.isEmpty { markAutomaticRulesHandled(for: departure) }
-        journeys.removeAll { matches($0.departure, departure) }
-        archivedJourneys.removeAll { matches($0.departure, departure) }
+        journeys.removeAll { $0.departure.matchesJourney(departure) }
+        archivedJourneys.removeAll { $0.departure.matchesJourney(departure) }
         for journey in removed { errors[journey.id] = nil }
         save()
     }
@@ -94,18 +94,16 @@ final class TrainTracker {
         store.saveRules(autoRules)
     }
 
-    func receive(_ departure: Departure, fromLiveDetails: Bool = false) {
-        guard let index = journeys.firstIndex(where: { matches($0.departure, departure) }) else { return }
-        var incoming = departure
-        incoming.id = journeys[index].id
-        let updated = journeys[index].accepting(incoming)
-        guard updated.departure.observedAt == incoming.observedAt else { return }
+    func receive(_ departure: Departure) {
+        guard let index = journeys.firstIndex(where: { $0.departure.matchesJourney(departure) }) else { return }
+        let updated = journeys[index].accepting(departure)
         if updated != journeys[index] {
             journeys[index] = updated
             save()
         }
-        if fromLiveDetails || updated.hasFinished || updated.departure.isCancelledAtDestination
-            || updated.departure.hasFreshReport(at: clock()) { errors[incoming.id] = nil }
+        if updated.hasFinished || updated.departure.hasFreshReport(at: clock()) {
+            errors[updated.id] = nil
+        }
     }
 
     func refresh() async {
@@ -113,35 +111,54 @@ final class TrainTracker {
         guard !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
-        for id in journeys.map(\.id) {
+        let now = clock()
+        let activeIDs = journeys.filter(\.needsLiveDetails).map(\.id)
+        let archiveIDs = archivedJourneys.filter { $0.needsArchiveFollowUp(at: now) }.map(\.id)
+        for id in activeIDs + archiveIDs {
             guard !Task.isCancelled else { return }
-            guard let journey = journeys.first(where: { $0.id == id }), journey.needsLiveDetails else { continue }
-            do {
-                let updated = try await provider.serviceDetails(for: journey.departure)
-                guard !Task.isCancelled else { return }
-                pruneExpired()
-                receive(updated, fromLiveDetails: true)
-            } catch {
-                guard !Task.isCancelled else { return }
-                pruneExpired()
-                if let current = journeys.first(where: { $0.id == id }), !current.hasFinished,
-                   !current.departure.isCancelledAtDestination {
-                    errors[id] = current.departure.hasFreshReport(at: clock())
-                        ? nil : "Live update unavailable · showing last report"
-                }
+            if let active = journeys.first(where: { $0.id == id }), active.needsLiveDetails {
+                await refreshDetails(for: active)
+            } else if let archived = archivedJourneys.first(where: { $0.id == id }), archived.needsArchiveFollowUp(at: clock()) {
+                await refreshDetails(for: archived)
             }
         }
     }
 
     func refreshArchivedJourney(id: String) async {
         guard let journey = archivedJourneys.first(where: { $0.id == id }),
-              journey.needsLiveDetails, journey.departure.serviceRID != nil,
-              let update = try? await provider.serviceDetails(for: journey.departure), !Task.isCancelled,
-              let index = archivedJourneys.firstIndex(where: { $0.id == id }) else { return }
-        let refreshed = archivedJourneys[index].accepting(update)
-        guard refreshed != archivedJourneys[index] else { return }
-        archivedJourneys[index] = refreshed
-        save()
+              journey.needsLiveDetails, journey.departure.serviceRID != nil else { return }
+        await refreshDetails(for: journey)
+    }
+
+    private func refreshDetails(for journey: TrackedJourney) async {
+        let id = journey.id
+        guard refreshingJourneys.insert(id).inserted else { return }
+        defer { refreshingJourneys.remove(id) }
+        do {
+            let update = try await provider.serviceDetails(for: journey.departure)
+            guard !Task.isCancelled else { return }
+            pruneExpired()
+            if let current = journeys.first(where: { $0.id == id && $0.departure.matchesJourney(update) }) {
+                if update.hasFreshReport(at: clock()) { receive(update) }
+                else { reportRefreshFailure(for: current) }
+            } else if let index = archivedJourneys.firstIndex(where: { $0.id == id }) {
+                let refreshed = archivedJourneys[index].accepting(update)
+                if refreshed != archivedJourneys[index] {
+                    archivedJourneys[index] = refreshed
+                    save()
+                }
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            pruneExpired()
+            if let current = journeys.first(where: { $0.id == id }) { reportRefreshFailure(for: current) }
+        }
+    }
+
+    private func reportRefreshFailure(for journey: TrackedJourney) {
+        guard !journey.hasFinished, !journey.departure.isCancelledAtDestination else { return }
+        errors[journey.id] = journey.departure.hasFreshReport(at: clock())
+            ? nil : "Live update unavailable · showing last report"
     }
 
     func configureAutomatic(_ rule: AutoTrackingRule) {

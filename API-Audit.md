@@ -1,4 +1,10 @@
-# Current subscription audit — 27 September 2026
+# Current subscriptions
+
+The app uses four Rail Data Marketplace subscriptions. Live Departures and Commute use Live Departure Board – Staff Version. Live Arrivals uses Live Arrival and Departure Boards version 1.1. Query Services and Service Details supplies full routes for tracked trains and Live departures, and Reference Data provides station names and disruption reasons. The README lists the matching build keys.
+
+---
+
+# Historical subscription audit — 27 September 2026
 
 Verified against production request URLs, Info.plist bindings and local configuration key names. Exactly three Marketplace subscriptions remain in use:
 
@@ -6,7 +12,7 @@ Verified against production request URLs, Info.plist bindings and local configur
 - **Live Departure Board - Staff Version**: `GetDepBoardWithDetails/{crs}/{time}` for current, earlier, later and next-day feeds, and recurring tracking lookup.
 - **Query Services and Service Details**: `GetServiceDetailsByRID/{rid}` for full routes and tracked-service updates.
 
-The following subscriptions shown in Marketplace are unused by this app and may be cancelled if no other application needs them:
+The following subscriptions shown in Marketplace were unused at the time of this audit:
 
 - Live Arrival and Departure Boards
 - NationalRail Knowledgebase Stations (JSON) - Prod

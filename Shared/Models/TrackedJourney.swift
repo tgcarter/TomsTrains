@@ -41,6 +41,15 @@ struct TrackedJourney: Codable, Identifiable, Equatable, Sendable {
     /// History records the full route even after the passenger reaches their stop.
     var needsLiveDetails: Bool { !departure.isServiceComplete }
 
+    func needsArchiveFollowUp(at date: Date) -> Bool {
+        guard needsLiveDetails, departure.serviceRID != nil, departure.status != .cancelled else { return false }
+        let terminus = departure.routeStops?.last { !$0.isCancelled }
+        let estimates = [terminus?.expected, terminus?.scheduled, departure.expectedArrival,
+                         departure.scheduledArrival, arrivalReport]
+        let end = max(estimates.compactMap { $0 }.max() ?? departure.scheduled, departure.scheduled)
+        return date < end.addingTimeInterval(7200) && date < departure.scheduled.addingTimeInterval(86400)
+    }
+
     func isCurrent(since dayStart: Date) -> Bool {
         if departure.scheduled >= dayStart { return true }
         if let arrivalReport { return arrivalReport >= dayStart }
@@ -50,11 +59,11 @@ struct TrackedJourney: Codable, Identifiable, Equatable, Sendable {
     }
 
     func accepting(_ update: Departure) -> TrackedJourney {
-        guard update.id == id, update.origin == departure.origin,
-              update.callingAt == departure.callingAt,
+        guard departure.matchesJourney(update),
               (update.observedAt ?? .distantPast) >= (departure.observedAt ?? .distantPast)
         else { return self }
         var merged = update.mergingEarlierStops(from: departure)
+        merged.id = id
         merged.scheduledArrival = merged.scheduledArrival ?? departure.scheduledArrival
         if !merged.isCancelledAtDestination {
             merged.actualArrival = TrackedJourney(departure: merged).reportedArrival ?? reportedArrival

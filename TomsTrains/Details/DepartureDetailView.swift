@@ -9,7 +9,7 @@ struct DepartureDetailView: View {
     @State private var isLoadingLocation = false
     @State private var showingAutoTracking = false
     private var service: Departure {
-        if let tracked = tracker?.journeys.first(where: { $0.id == departure.id })?.departure { return tracked }
+        if let tracked = tracker?.journey(for: departure)?.departure { return tracked }
         return detailedDeparture?.mergingEarlierStops(from: departure) ?? departure
     }
     private var detailsKey: String {
@@ -73,9 +73,10 @@ struct DepartureDetailView: View {
         do {
             let updated = try await provider.serviceDetails(for: service)
             guard !Task.isCancelled else { return }
+            guard updated.hasFreshReport(at: .now) else { throw RailAPIError.unavailable }
             let merged = updated.mergingEarlierStops(from: service)
             detailedDeparture = merged
-            tracker?.receive(merged, fromLiveDetails: true)
+            tracker?.receive(merged)
             locationError = nil
         } catch {
             guard !Task.isCancelled else { return }

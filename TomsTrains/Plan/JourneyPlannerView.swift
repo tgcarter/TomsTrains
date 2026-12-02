@@ -29,6 +29,7 @@ struct JourneyPlannerView: View {
               let stations = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
         return stations
     }()
+    private static let supportedStationCodes = Set(stationIDs.keys)
 
     @State private var form = Form()
     @State private var picking: Endpoint?
@@ -70,7 +71,7 @@ struct JourneyPlannerView: View {
                         case .from: form.from = station
                         case .to: form.to = station
                         }
-                    })
+                    }, supportedStationCodes: Self.supportedStationCodes)
                 }
             }
             .onChange(of: form) { _, _ in

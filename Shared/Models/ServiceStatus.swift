@@ -38,3 +38,21 @@ enum ServiceStatus: Equatable, Codable, Sendable {
         }
     }
 }
+
+struct DisruptionReason {
+    var code: Int?
+    var text: String?
+    let status: ServiceStatus
+
+    var isCancellation: Bool {
+        if case .cancelled = status { return true }
+        return false
+    }
+
+    func retaining(from previous: Self) -> Self {
+        guard text == nil, isCancellation == previous.isCancellation, status != .onTime else { return self }
+        if case .early = status { return self }
+        let code = code ?? previous.code
+        return Self(code: code, text: code == previous.code ? previous.text : nil, status: status)
+    }
+}

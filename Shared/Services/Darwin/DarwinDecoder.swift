@@ -1,6 +1,28 @@
 import Foundation
 
 enum DarwinDecoder {
+    struct ServiceDetails {
+        let object: [String: Any]
+        let observedAt: Date
+
+        init?(_ data: Data, rid: String) throws {
+            let decoded = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
+            if decoded is NSNull { return nil }
+            guard let object = decoded as? [String: Any], object["rid"] as? String == rid,
+                  let observedAt = DarwinDecoder.time(object["generatedAt"]) else { throw RailAPIError.invalidResponse }
+            self.object = object
+            self.observedAt = observedAt
+        }
+
+        var locations: [[String: Any]]? { object["locations"] as? [[String: Any]] }
+
+        func boardingIndex(at station: Station, scheduled: Date) -> Int? {
+            locations?.firstIndex {
+                $0["crs"] as? String == station.rawValue && DarwinDecoder.time($0["std"]) == scheduled
+            }
+        }
+    }
+
     static func object(_ data: Data) throws -> [String: Any] {
         guard let object = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) as? [String: Any] else { throw RailAPIError.invalidResponse }
         return object
@@ -69,6 +91,42 @@ enum DarwinDecoder {
         return cleaned.isEmpty || Int(cleaned) != nil ? nil : cleaned
     }
 
+    static func endpointNames(_ value: Any?, includeVia: Bool = true) -> String? {
+        let names = (value as? [[String: Any]] ?? []).compactMap { location -> String? in
+            guard location["isOperationalEndPoint"] as? Bool != true,
+                  let name = nonblankName(location["locationName"]) else { return nil }
+            if includeVia, let via = nonblankName(location["via"]) { return name + " " + via }
+            return name
+        }
+        return names.isEmpty ? nil : names.joined(separator: " / ")
+    }
+
+    static func serviceDestination(_ service: [String: Any], onward: [[String: Any]]) -> ServiceDestination {
+        let lastCall = onward.last(where: isPassengerCall)
+        let lastName = nonblankName(lastCall?["locationName"])
+        let scheduled = endpointNames(service["destination"])
+        let cancelledEnd = lastCall.flatMap { isWithdrawn($0) ? lastName : nil }
+        let sameEndpoint = endpointNames(service["destination"], includeVia: false)
+            == endpointNames(service["currentDestinations"], includeVia: false)
+        let current = sameEndpoint ? scheduled : endpointNames(service["currentDestinations"])
+        return ServiceDestination(scheduled: scheduled ?? cancelledEnd, current: current, lastCall: lastName)
+    }
+
+    private static func nonblankName(_ value: Any?) -> String? {
+        guard let name = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        return name
+    }
+
+    static func calls(at station: Station, in locations: [[String: Any]]) -> [[String: Any]] {
+        locations.filter { $0["crs"] as? String == station.rawValue && isPassengerCall($0) }
+    }
+
+    static func skips(_ station: Station, service: [String: Any], onward: [[String: Any]]) -> Bool {
+        if service["filterLocationCancelled"] as? Bool == true { return true }
+        let calls = calls(at: station, in: onward)
+        return !calls.isEmpty && calls.allSatisfy(isWithdrawn)
+    }
+
     static func departure(fromBoardService service: [String: Any], board: [String: Any],
                           origin: Station, destination: Station, observed: Date, id: String) -> Departure? {
         var boarding = service
@@ -92,9 +150,10 @@ enum DarwinDecoder {
         }
         let departures = (board["trainServices"] as? [[String: Any]] ?? []).compactMap { service -> Departure? in
             guard (service["serviceIsSupressed"] as? Bool != true || reported(service, arrival: false, observed: observed) != nil), service["isPassengerService"] as? Bool != false,
-                  let rid = service["rid"] as? String else { return nil }
+                  let rid = service["rid"] as? String, let scheduled = time(service["std"]) else { return nil }
+            let call = BoardingCall(serviceID: rid, station: origin, scheduled: scheduled)
             return departure(fromBoardService: service, board: board, origin: origin, destination: destination,
-                observed: observed, id: "\(origin.rawValue)-\(rid)")
+                observed: observed, id: call.id)
         }
         var station = origin
         station.displayName = board["locationName"] as? String
@@ -165,24 +224,30 @@ enum DarwinDecoder {
     }
 
     static func departure(service: [String: Any], locations: [[String: Any]], boarding: Int,
-        destination: Station, observed: Date, id: String, hasCompleteRoute: Bool = false) -> Departure? {
+        destination: Station, observed: Date, id: String, hasCompleteRoute: Bool = false,
+        knownSkippedDestination: Bool = false) -> Departure? {
         let originCall = locations[boarding]
         let hasBoardingReport = reported(originCall, arrival: false, observed: observed) != nil
         guard isPassengerCall(originCall),
               let originCode = originCall["crs"] as? String, var origin = Station(rawValue: originCode),
               let scheduled = time(originCall["std"]),
               (originCall["serviceIsSupressed"] as? Bool != true || hasBoardingReport || hasCompleteRoute),
-              let destinationIndex = locations.indices.dropFirst(boarding + 1).first(where: {
-                  locations[$0]["crs"] as? String == destination.rawValue &&
-                  isPassengerCall(locations[$0])
-              }) else { return nil }
+              service["filterLocationOperational"] as? Bool != true else { return nil }
         origin.displayName = originCall["locationName"] as? String
-        let destinationCall = locations[destinationIndex]
-        let keepsEndpoints = hasCompleteRoute || hasBoardingReport
+        let onward = locations.dropFirst(boarding + 1)
+        let destinationIndex = onward.firstIndex { $0["crs"] as? String == destination.rawValue && isPassengerCall($0) }
+        let filterCancelled = service["filterLocationCancelled"] as? Bool == true
+            || (destinationIndex == nil && knownSkippedDestination)
+        guard destinationIndex != nil || filterCancelled else { return nil }
+        var destinationCall = destinationIndex.map { locations[$0] } ?? [:]
+        if filterCancelled { destinationCall["isCancelled"] = true }
+        var routeLocations = locations
+        if let destinationIndex { routeLocations[destinationIndex] = destinationCall }
+        let keepsEndpoints = hasCompleteRoute || hasBoardingReport || isWithdrawn(destinationCall)
         guard visibleOrCompleted(destinationCall, observed: observed) || keepsEndpoints else { return nil }
-        let route = routeStops(locations, boarding: boarding, destination: destinationIndex, observed: observed,
+        let route = routeStops(routeLocations, boarding: boarding, destination: destinationIndex, observed: observed,
             id: id, includesSuppressedEndpoints: keepsEndpoints)
-        let terminal = locations.last(where: { isPassengerCall($0) && !isWithdrawn($0) })
+        let terminal = routeLocations.dropFirst(boarding + 1).last { isPassengerCall($0) && !isWithdrawn($0) }
         let terminalActual = terminal.flatMap {
             reported($0, arrival: true, observed: observed) ?? reported($0, arrival: false, observed: observed)
         }
@@ -191,12 +256,12 @@ enum DarwinDecoder {
         let predictedArrival = isWithdrawn(destinationCall) ? nil : (actualArrival ?? forecast(destinationCall, arrival: true))
         // Darwin normally supplies ReasonCodeWithLocation objects. Preserve the
         // codes for official reference-data resolution; never treat a code as text.
-        let delayReason = service["delayReason"] ?? originCall["delayReason"]
-        let cancellationReason = service["cancelReason"] ?? originCall["cancelReason"]
+        let delayReason = originCall["delayReason"].flatMap { $0 is NSNull ? nil : $0 } ?? service["delayReason"]
+        let cancellationReason = originCall["cancelReason"].flatMap { $0 is NSNull ? nil : $0 } ?? service["cancelReason"]
         let reason = isWithdrawn(originCall) || isWithdrawn(destinationCall)
-            ? reasonText(cancellationReason) ?? reasonText(delayReason) : reasonText(delayReason)
-        let finalName = (service["destination"] as? [[String: Any]])?.compactMap { $0["locationName"] as? String }.joined(separator: " / ")
-            ?? locations.last(where: isPassengerCall)?["locationName"] as? String ?? destination.name
+            ? reasonText(cancellationReason) ?? (reasonCode(cancellationReason) == nil ? reasonText(delayReason) : nil)
+            : reasonText(delayReason)
+        let destinationReport = serviceDestination(service, onward: Array(routeLocations.dropFirst(boarding + 1)))
         // Board history may be truncated; only the declared origin or a complete
         // service-details route can establish where the train actually starts.
         let declaredOrigin = (service["origin"] as? [[String: Any]])?.first
@@ -217,7 +282,7 @@ enum DarwinDecoder {
         case .delayedWithoutEstimate: "Delayed"
         default: nil
         }
-        return Departure(id: id, origin: origin, destination: finalName, callingAt: [destination], scheduled: scheduled,
+        return Departure(id: id, origin: origin, destination: destinationReport.name ?? destination.name, callingAt: [destination], scheduled: scheduled,
             status: status(originCall, arrival: false, observed: observed), platform: platform(originCall, observed: observed),
             operatorName: service["operator"] as? String ?? "National Rail",
             journeyMinutes: arrival.map { Int($0.timeIntervalSince(scheduled) / 60) }, disruptionReason: reason,
@@ -225,7 +290,8 @@ enum DarwinDecoder {
             arrivalStatus: arrivalStatus,
             routeStops: route, observedAt: observed, operatorCode: service["operatorCode"] as? String,
             actualArrival: actualArrival, serviceRID: service["rid"] as? String, terminalActual: terminalActual,
-            delayReasonCode: reasonCode(delayReason), cancellationReasonCode: reasonCode(cancellationReason), serviceOrigin: serviceOrigin)
+            delayReasonCode: reasonCode(delayReason), cancellationReasonCode: reasonCode(cancellationReason),
+            serviceOrigin: serviceOrigin, destinationReport: destinationReport)
     }
 
 }

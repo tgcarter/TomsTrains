@@ -62,6 +62,47 @@ final class AutoTrackingTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(tracker.journeys.first).departure.isBetweenStations)
     }
 
+    @MainActor func testStaleSuccessDoesNotClearAnActiveTrackingWarning() async throws {
+        let name = "tracking-stale-success-\(UUID())"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let now = morning.addingTimeInterval(1200)
+        var service = train("stale", scheduled: morning.addingTimeInterval(600))
+        service.observedAt = morning
+        var stale = service
+        stale.observedAt = morning.addingTimeInterval(300)
+        var fresh = service
+        fresh.observedAt = now
+        let provider = TrackingDetailsTestProvider(reports: [stale, fresh])
+        let tracker = TrainTracker(defaults: defaults, provider: provider, clock: { now })
+        tracker.toggle(service)
+
+        await tracker.refresh()
+        XCTAssertNotNil(tracker.errors[service.id])
+        XCTAssertEqual(tracker.journeys.first?.departure.observedAt, morning)
+        await tracker.refresh()
+        XCTAssertNil(tracker.errors[service.id])
+        XCTAssertEqual(tracker.journeys.first?.departure.observedAt, now)
+    }
+
+    func testSparseMatchingReportRetainsTheExistingDisruptionReason() {
+        var service = train("delayed", scheduled: morning.addingTimeInterval(600))
+        service.status = .delayed(minutes: 6)
+        service.delayReasonCode = 123
+        service.disruptionReason = "Signal failure"
+        service.observedAt = morning
+        var sparse = service
+        sparse.disruptionReason = nil
+        sparse.observedAt = morning.addingTimeInterval(30)
+        let tracked = TrackedJourney(departure: service)
+        XCTAssertEqual(tracked.accepting(sparse).departure.disruptionReason, "Signal failure")
+        sparse.delayReasonCode = 124
+        XCTAssertNil(tracked.accepting(sparse).departure.disruptionReason)
+        sparse.status = .onTime
+        sparse.delayReasonCode = 123
+        XCTAssertNil(tracked.accepting(sparse).departure.disruptionReason)
+    }
+
     @MainActor func testMultipleTrainsSurviveRestartAndStopIndependently() throws {
         let name = "auto-test-\(UUID())"
         let defaults = UserDefaults(suiteName: name)!
@@ -364,6 +405,33 @@ final class AutoTrackingTests: XCTestCase {
         let restored = try XCTUnwrap(TrainTracker(defaults: defaults).previouslyTracked.first)
         XCTAssertEqual(restored.reportedArrival, saved.actualArrival)
         XCTAssertEqual(restored.departure.routePosition?.last.crs, "PBO")
+    }
+
+    @MainActor func testForegroundRefreshCompletesAnArchivedRouteAfterReset() async throws {
+        let name = "archive-poll-\(UUID())"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let reset = date("2026-12-02T02:00:00Z")
+        let now = reset.addingTimeInterval(60)
+        var service = train("late-run", scheduled: reset.addingTimeInterval(-1200))
+        service.serviceRID = "late-run"
+        service.observedAt = reset
+        service.actualArrival = reset.addingTimeInterval(-60)
+        TrackingStore(defaults: defaults).saveJourneys(.init(current: [TrackedJourney(departure: service)]))
+        var complete = service
+        complete.observedAt = now
+        complete.terminalActual = now
+        let tracker = TrainTracker(defaults: defaults, provider: TrackingDetailsTestProvider(reports: [complete]),
+                                   routeSettings: RouteSettings(), clock: { now })
+
+        XCTAssertTrue(tracker.journeys.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(tracker.previouslyTracked.first).needsLiveDetails)
+        XCTAssertFalse(TrackedJourney(departure: service).needsArchiveFollowUp(at: reset.addingTimeInterval(7200)))
+        await tracker.refresh()
+        XCTAssertTrue(tracker.journeys.isEmpty)
+        let saved = try XCTUnwrap(TrackingStore(defaults: defaults).loadJourneys().archived.first)
+        XCTAssertTrue(saved.departure.isServiceComplete)
+        XCTAssertEqual(saved.reportedArrival, service.actualArrival)
     }
 
     @MainActor func testOvernightTrainCanFinishAfterReset() {
