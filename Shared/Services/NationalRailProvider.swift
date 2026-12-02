@@ -57,7 +57,13 @@ struct NationalRailProvider: DepartureProviding {
                 break
             }
         }
-        do { departures = try await reference.explaining(departures) }
+        var recent = tomorrow ? [] : Departure.earlier(from: loaded.flatMap(\.departures), at: date,
+            selection: selection, since: settings.travelDayStart(at: date))
+        do {
+            let explained = try await reference.explaining(departures + recent)
+            recent = Array(explained.dropFirst(departures.count))
+            departures = Array(explained.prefix(departures.count))
+        }
         catch { try Task.checkCancellation() }
         var noticeIDs = Set<String>()
         let notices = loaded.flatMap { $0.stationNotices ?? [] }
@@ -65,7 +71,8 @@ struct NationalRailProvider: DepartureProviding {
         return DepartureSnapshot(fetchedAt: loaded.map(\.fetchedAt).min() ?? date,
             departures: departures,
             stationNotices: notices, routeKey: selection.key,
-            hasLaterDepartures: searchedUntil < cutoff || departures.count > limit)
+            hasLaterDepartures: searchedUntil < cutoff || departures.count > limit,
+            recentDepartures: recent.isEmpty ? nil : recent)
     }
 
     func automaticDeparture(for rule: AutoTrackingRule, at date: Date) async throws -> Departure? {
@@ -96,7 +103,9 @@ struct NationalRailProvider: DepartureProviding {
         let boards = try await boards(selection: selection, start: start,
             window: min(120, max(1, Int(ceil(end.timeIntervalSince(start) / 60)))))
         guard boards.allSatisfy({ $0.isFresh(at: date, settings: settings) }) else { throw RailAPIError.unavailable }
-        return Departure.earlier(from: boards.flatMap(\.departures).filter { $0.scheduled < end },
+        return Departure.earlier(from: boards.flatMap(\.departures).filter {
+            $0.scheduled < end || $0.actualDeparture.map { $0 < end } == true
+        },
             at: date, selection: selection, since: start)
     }
 
@@ -237,13 +246,10 @@ struct NationalRailProvider: DepartureProviding {
 
         // Absence is only useful while the train was still due to depart. Once
         // due, the board could simply have dropped a train that ran normally.
-        let hasDeparted = departure.routeStops?.drop(while: { !$0.isBoarding }).contains {
-            $0.actualDeparture != nil || (!$0.isBoarding && $0.actual != nil)
-        } == true
         guard matches.isEmpty, services.allSatisfy({ $0["rid"] is String }),
               board["isTruncated"] as? Bool != true,
               let previousReport = departure.observedAt, observed > previousReport,
-              now < expected, observed < expected, !hasDeparted, !departure.isCancelledAtDestination,
+              now < expected, observed < expected, !departure.hasDeparted(at: now), !departure.isCancelledAtDestination,
               !TrackedJourney(departure: departure).hasFinished else { throw RailAPIError.serviceNotFound }
         return DarwinDecoder.withdrawnDeparture(departure, service: [:], observed: observed, rid: rid,
             reason: "This service was removed from National Rail’s departure board.")

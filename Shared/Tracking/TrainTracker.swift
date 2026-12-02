@@ -100,9 +100,12 @@ final class TrainTracker {
         incoming.id = journeys[index].id
         let updated = journeys[index].accepting(incoming)
         guard updated.departure.observedAt == incoming.observedAt else { return }
-        journeys[index] = updated
-        if fromLiveDetails || updated.hasFinished || updated.departure.isCancelledAtDestination { errors[incoming.id] = nil }
-        save()
+        if updated != journeys[index] {
+            journeys[index] = updated
+            save()
+        }
+        if fromLiveDetails || updated.hasFinished || updated.departure.isCancelledAtDestination
+            || updated.departure.hasFreshReport(at: clock()) { errors[incoming.id] = nil }
     }
 
     func refresh() async {
@@ -123,7 +126,8 @@ final class TrainTracker {
                 pruneExpired()
                 if let current = journeys.first(where: { $0.id == id }), !current.hasFinished,
                    !current.departure.isCancelledAtDestination {
-                    errors[id] = "Live update unavailable · showing last report"
+                    errors[id] = current.departure.hasFreshReport(at: clock())
+                        ? nil : "Live update unavailable · showing last report"
                 }
             }
         }

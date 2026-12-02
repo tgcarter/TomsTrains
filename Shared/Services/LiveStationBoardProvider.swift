@@ -84,6 +84,72 @@ struct LiveStationBoard: Sendable {
     }
 }
 
+struct LiveBoardRequest: Equatable, Sendable {
+    let station: Station
+    let mode: LiveBoardMode
+    let filter: Station?
+
+    func matches(_ board: LiveStationBoard) -> Bool {
+        station == board.station && mode == board.mode && filter == board.filterStation
+    }
+}
+
+struct LiveBoardState {
+    private var selection: LiveBoardRequest?
+    private var snapshot: LiveStationBoard?
+    private var refreshID: UUID?
+    private var failure: String?
+    var pages = LiveBoardPages()
+
+    func board(for request: LiveBoardRequest?) -> LiveStationBoard? {
+        guard let snapshot, request?.matches(snapshot) == true else { return nil }
+        return snapshot
+    }
+
+    func message(for request: LiveBoardRequest?) -> String? {
+        guard request == selection, let failure else { return nil }
+        return board(for: request)?.servicesUnavailable == false ? "Couldn’t refresh. Showing the last update." : failure
+    }
+
+    mutating func select(_ request: LiveBoardRequest?) {
+        guard request != selection else { return }
+        selection = request
+        refreshID = nil
+        failure = nil
+        pages = LiveBoardPages()
+    }
+
+    mutating func beginRefresh(for request: LiveBoardRequest) -> UUID {
+        select(request)
+        let id = UUID()
+        refreshID = id
+        failure = nil
+        return id
+    }
+
+    mutating func receive(_ board: LiveStationBoard, id: UUID) {
+        guard refreshID == id, selection?.matches(board) == true else { return }
+        if let cached = self.board(for: selection), !cached.servicesUnavailable {
+            if board.servicesUnavailable {
+                fail(RailAPIError.unavailable.localizedDescription, id: id)
+                return
+            }
+            if board.updatedAt < cached.updatedAt {
+                refreshID = nil
+                return
+            }
+        }
+        snapshot = board
+        refreshID = nil
+    }
+
+    mutating func fail(_ message: String, id: UUID) {
+        guard refreshID == id else { return }
+        failure = message
+        refreshID = nil
+    }
+}
+
 struct LiveBoardPages {
     enum Page {
         case loading(UUID)
@@ -323,7 +389,7 @@ struct LiveStationBoardProvider: Sendable {
         updated.reasonCode = DarwinDecoder.reasonCode(reason)
         updated.retainReason(from: train)
         updated.stops = DarwinDecoder.routeStops(locations, boarding: index, destination: nil, observed: observed,
-            id: train.id, includesSuppressedCancellations: true)
+            id: train.id, includesSuppressedEndpoints: true)
         return updated
     }
 

@@ -113,8 +113,6 @@ final class DepartureBoard {
         earlierPagination = EarlierDeparturePagination()
         earlierCursor = nil
         moreHistoryAvailable = true
-        recentServices = []
-        recentRouteKey = nil
         earlierError = nil
         hasLoadedEarlier = false
         isLoadingEarlier = false
@@ -146,7 +144,7 @@ final class DepartureBoard {
                 let updated = loaded.map { service in
                     service.retainingHistoricalReport(from: retained.first { $0.id == service.id })
                 }
-                earlier = Departure.earlier(from: updated + retained, at: clock(), selection: selection, since: settings.travelDayStart(at: clock()))
+                earlier = history(from: updated + retained, at: clock(), selection: selection)
                 if revealMore {
                     earlierCursor = start
                     moreHistoryAvailable = start > settings.travelDayStart(at: requestedAt)
@@ -157,7 +155,7 @@ final class DepartureBoard {
             hasLoadedEarlier = true
         } catch {
             guard !Task.isCancelled, earlierRequestID == id else { return }
-            earlier = Departure.earlier(from: earlier + recentServices, at: clock(), selection: selection, since: settings.travelDayStart(at: clock()))
+            earlier = history(from: earlier + recentServices, at: clock(), selection: selection)
             if !hasLoadedEarlier { earlierPagination.revealMore() }
             hasLoadedEarlier = true
             earlierError = "Earlier services couldn’t be updated. Showing any trains already seen in this session."
@@ -179,7 +177,18 @@ final class DepartureBoard {
 
     var departures: [Departure] {
         guard let snapshot, snapshot.isFresh(at: now, settings: settings) else { return [] }
-        return Departure.board(from: snapshot.departures, at: now, limit: upcomingLimit, selection: settings.selection(at: now))
+        let departed = Set(recentServices.filter { $0.hasDeparted(at: now) }.map(\.id))
+        return Departure.board(from: snapshot.departures.filter { !departed.contains($0.id) },
+            at: now, limit: upcomingLimit, selection: settings.selection(at: now))
+    }
+
+    private func history(from reports: [Departure], at date: Date, selection: RouteSelection) -> [Departure] {
+        var missingFromUpcoming: Set<String> = []
+        if let snapshot, snapshot.isFresh(at: date, settings: settings) {
+            missingFromUpcoming = Set(recentServices.map(\.id)).subtracting(snapshot.departures.map(\.id))
+        }
+        return Departure.earlier(from: reports, at: date, selection: selection, since: settings.travelDayStart(at: date),
+            missingFromUpcoming: missingFromUpcoming)
     }
 
     func refresh(settings: RouteSettings? = nil, resetPagination: Bool = false) async {
@@ -198,6 +207,7 @@ final class DepartureBoard {
         if recentRouteKey != selection.key || travelDayStart != dayStart {
             resetEarlier()
             resetTomorrow()
+            recentServices = []
             recentRouteKey = selection.key
             travelDayStart = dayStart
         }
@@ -206,15 +216,17 @@ final class DepartureBoard {
             let fresh = try await railProvider.snapshot(at: now, tomorrow: false, limit: upcomingLimit)
             guard refreshID == requestID, !Task.isCancelled else { return }
             snapshot = fresh
+            let previous = Dictionary(uniqueKeysWithValues: recentServices.map { ($0.id, $0) })
+            let updatedReports = fresh.reports.map { $0.retainingHistoricalReport(from: previous[$0.id]) }
             var seen = Set<String>()
-            recentServices = (fresh.departures + recentServices).filter {
+            recentServices = (updatedReports + recentServices).filter {
                 $0.scheduled >= now.addingTimeInterval(-7200) && seen.insert($0.id).inserted
             }
             if hasLoadedEarlier {
                 let updated = earlier.map { service in
                     service.retainingHistoricalReport(from: recentServices.first { $0.id == service.id })
                 }
-                earlier = Departure.earlier(from: updated + recentServices, at: now, selection: selection, since: self.settings.travelDayStart(at: now))
+                earlier = history(from: updated + recentServices, at: now, selection: selection)
             }
             errorMessage = snapshot?.isFresh(at: now, settings: self.settings) == true ? nil : "National Rail’s latest board is out of date. Pull down to try again."
         } catch {

@@ -79,7 +79,8 @@ struct DepartureDetailView: View {
             locationError = nil
         } catch {
             guard !Task.isCancelled else { return }
-            locationError = service.isCancelledAtDestination ? nil : "Live update unavailable · showing last report"
+            locationError = service.isCancelledAtDestination || service.hasFreshReport(at: .now)
+                ? nil : "Live update unavailable · showing last report"
         }
     }
 

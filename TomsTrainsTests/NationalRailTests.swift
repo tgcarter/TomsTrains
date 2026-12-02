@@ -30,6 +30,37 @@ final class NationalRailTests: XCTestCase {
         try XCTUnwrap(DarwinDecoder.decode(data, origin: .stPancras, destination: .stNeots, now: now).departures.first)
     }
 
+    func testLiveKeepsCachedDeparturesDuringRefreshAndOnlyWarnsOnFailure() throws {
+        let board = try LiveStationBoardProvider.decode(Self.board(), station: .stPancras, mode: .departures,
+            now: now, includeRecent: true)
+        let request = LiveBoardRequest(station: .stPancras, mode: .departures, filter: nil)
+        var state = LiveBoardState()
+        let first = state.beginRefresh(for: request)
+        state.receive(board, id: first)
+
+        let returnTime = now.addingTimeInterval(RailDate.reportLifetime + 1)
+        XCTAssertFalse(try XCTUnwrap(state.board(for: request)).isFresh(at: returnTime))
+        let refresh = state.beginRefresh(for: request)
+        XCTAssertEqual(state.board(for: request)?.trains.map(\.id), board.trains.map(\.id))
+        XCTAssertNil(state.message(for: request))
+        state.fail("Late error from a cancelled request", id: first)
+        XCTAssertNil(state.message(for: request))
+
+        let unavailable = LiveStationBoard(station: request.station, mode: request.mode, filterStation: request.filter,
+            updatedAt: returnTime, trains: [], notices: [], servicesUnavailable: true)
+        state.receive(unavailable, id: refresh)
+        XCTAssertEqual(state.board(for: request)?.updatedAt, board.updatedAt)
+        XCTAssertNotNil(state.message(for: request))
+
+        let retry = state.beginRefresh(for: request)
+        XCTAssertNil(state.message(for: request))
+        let arrivals = LiveBoardRequest(station: .stPancras, mode: .arrivals, filter: nil)
+        state.select(arrivals)
+        state.fail("Late error from the previous search", id: retry)
+        XCTAssertNil(state.board(for: arrivals))
+        XCTAssertNil(state.message(for: arrivals))
+    }
+
     func testLivePageResetDiscardsLoadedPagesAndIgnoresInFlightResponses() throws {
         let board = try LiveStationBoardProvider.decode(Self.board(), station: .stPancras, mode: .departures,
             now: now, includeRecent: true)
@@ -500,6 +531,26 @@ final class NationalRailTests: XCTestCase {
         XCTAssertTrue(trains.allSatisfy { $0.platform == "B" && $0.departureStatus == .delayed(minutes: 3) })
     }
 
+    func testBoardKeepsANewlyDepartedTrainAvailableForHistoryAndTracking() async throws {
+        let payload = Self.board(serviceChanges: ["std": "2026-09-22T15:50:00", "atd": "2026-09-22T15:49:42",
+                                                  "serviceIsSupressed": true],
+            destinationChanges: ["serviceIsSupressed": true, "arrivalType": "Forecast", "departureType": "Forecast"])
+        var settings = RouteSettings()
+        settings.starts = [.stPancras]
+        settings.ends = [.stNeots]
+        settings.manualReversed = false
+        settings.manualUntil = now.addingTimeInterval(3600)
+        let provider = NationalRailProvider(settings: settings, apiKey: "key", transport: { request in
+            (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+
+        let snapshot = try await provider.snapshot(at: now)
+        XCTAssertTrue(snapshot.departures.isEmpty)
+        XCTAssertEqual(snapshot.reports.first?.actualDeparture, date("2026-09-22T15:49:42"))
+        let history = try await provider.earlierDepartures(at: now)
+        XCTAssertEqual(history.map(\.id), snapshot.reports.map(\.id))
+    }
+
     func testDetailsUseRIDAndPreserveTrackingIdentity() async throws {
         let train = try decode(Self.board())
         let payload = try Self.details(from: Self.board())
@@ -582,6 +633,24 @@ final class NationalRailTests: XCTestCase {
         let result = try await provider.serviceDetails(for: train)
         XCTAssertEqual(result.journeyStatus, .cancelled)
         XCTAssertEqual(result.routeStops?.first(where: \.isBoarding)?.isCancelled, true)
+    }
+
+    func testTrackedDetailsPreserveActualDepartureWhenBoardingCallIsSuppressedAndSparse() async throws {
+        let departed = try decode(Self.board(destinationChanges: ["arrivalType": "Forecast", "departureType": "Forecast"]))
+        let payload = try Self.details(from: Self.board(
+            serviceChanges: ["serviceIsSupressed": true, "departureType": "NoLog"],
+            destinationChanges: ["serviceIsSupressed": true, "arrivalType": "Forecast", "departureType": "Forecast"],
+            boardChanges: ["generatedAt": "2026-09-22T15:51:00+01:00"]))
+        let provider = NationalRailProvider(detailsKey: "key", transport: { request in
+            (payload, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+
+        let updated = try await provider.serviceDetails(for: departed)
+        XCTAssertEqual(updated.observedAt, now.addingTimeInterval(60))
+        XCTAssertEqual(updated.actualDeparture, departed.actualDeparture)
+        XCTAssertTrue(updated.isBetweenStations)
+        XCTAssertEqual(updated.routeStops?.first(where: \.isDestination)?.crs, "SNO")
+        XCTAssertFalse(TrackedJourney(departure: updated).hasArrived)
     }
 
     func testMissingDetailsAndFreshBoardOmissionCancelATrainStillDueToDepart() async throws {
@@ -960,7 +1029,8 @@ final class NationalRailTests: XCTestCase {
 
     func testUnknownDepartureRemainsUpcomingUntilActualDeparture() throws {
         for type in ["Delayed", "NoLog"] {
-            let train = try decode(Self.board(serviceChanges: ["departureType": type]))
+            let train = try decode(Self.board(serviceChanges: ["departureType": type],
+                destinationChanges: ["arrivalType": "Forecast", "departureType": "Forecast"]))
             let selection = RouteSettings().selection(at: now)
             XCTAssertEqual(Departure.board(from: [train], at: now, selection: selection).count, 1)
             XCTAssertTrue(Departure.earlier(from: [train], at: now, selection: selection).isEmpty)
@@ -969,6 +1039,14 @@ final class NationalRailTests: XCTestCase {
         let selection = RouteSettings().selection(at: now)
         XCTAssertTrue(Departure.board(from: [actual], at: now, selection: selection).isEmpty)
         XCTAssertEqual(Departure.earlier(from: [actual], at: now, selection: selection).count, 1)
+    }
+
+    func testDownstreamMovementPutsAnUnreportedBoardingInHistoryWithoutInventingATime() throws {
+        let train = try decode(Self.board(serviceChanges: ["departureType": "NoLog"]))
+        let selection = RouteSettings().selection(at: now)
+        XCTAssertNil(train.actualDeparture)
+        XCTAssertTrue(Departure.board(from: [train], at: now, selection: selection).isEmpty)
+        XCTAssertEqual(Departure.earlier(from: [train], at: now, selection: selection).map(\.id), [train.id])
     }
 
     func testStationNoticesMergeAcrossOriginsAndDeduplicateWindows() async throws {

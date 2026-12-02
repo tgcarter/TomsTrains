@@ -28,6 +28,40 @@ final class AutoTrackingTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(AutoTrackingRule.self, from: JSONEncoder().encode(rule)), rule)
     }
 
+    @MainActor func testTrackedDepartureKeepsItsPositionDuringAPartialFeedGap() async throws {
+        let name = "tracking-feed-gap-\(UUID())"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let clock = ContinuousTestClock(morning)
+        let provider = NationalRailProvider(detailsKey: "details", transport: { _ in throw RailAPIError.unavailable })
+        let tracker = TrainTracker(defaults: defaults, provider: provider, routeSettings: RouteSettings(), clock: { clock.now })
+        var service = train("departed", scheduled: morning.addingTimeInterval(-60))
+        service.serviceRID = "202609230001"
+        service.observedAt = morning
+        service.routeStops = [
+            RouteStop(id: "kgx", crs: "KGX", name: "King’s Cross", scheduled: service.scheduled,
+                expected: nil, actual: service.scheduled, isCancelled: false, estimate: nil, isBoarding: true,
+                isDestination: false, actualDeparture: service.scheduled),
+            RouteStop(id: "sno", crs: "SNO", name: "St Neots", scheduled: morning.addingTimeInterval(3000),
+                expected: nil, actual: nil, isCancelled: false, estimate: nil, isBoarding: false, isDestination: true)
+        ]
+        tracker.toggle(service)
+
+        await tracker.refresh()
+        XCTAssertNil(tracker.errors[service.id])
+        XCTAssertTrue(try XCTUnwrap(tracker.journeys.first).departure.isBetweenStations)
+
+        clock.now = morning.addingTimeInterval(RailDate.reportLifetime + 1)
+        await tracker.refresh()
+        XCTAssertNotNil(tracker.errors[service.id])
+        XCTAssertEqual(tracker.journeys.first?.departure.actualDeparture, service.scheduled)
+
+        service.observedAt = clock.now
+        tracker.receive(service)
+        XCTAssertNil(tracker.errors[service.id])
+        XCTAssertTrue(try XCTUnwrap(tracker.journeys.first).departure.isBetweenStations)
+    }
+
     @MainActor func testMultipleTrainsSurviveRestartAndStopIndependently() throws {
         let name = "auto-test-\(UUID())"
         let defaults = UserDefaults(suiteName: name)!

@@ -137,14 +137,14 @@ enum DarwinDecoder {
     }
 
     static func routeStops(_ locations: [[String: Any]], boarding: Int?, destination: Int?,
-                           observed: Date, id: String, includesSuppressedCancellations: Bool = false) -> [RouteStop] {
+                           observed: Date, id: String, includesSuppressedEndpoints: Bool = false) -> [RouteStop] {
         locations.enumerated().compactMap { index, call -> RouteStop? in
             let isBoarding = index == boarding
             let isDestination = index == destination
             let cancelled = isWithdrawn(call)
             guard let code = call["crs"] as? String, !code.isEmpty, isPassengerCall(call),
                   visibleOrCompleted(call, observed: observed)
-                    || includesSuppressedCancellations && (isBoarding || isDestination) && cancelled else { return nil }
+                    || includesSuppressedEndpoints && (isBoarding || isDestination) else { return nil }
             let atd = cancelled ? nil : reported(call, arrival: false, observed: observed)
             let ata = cancelled ? nil : reported(call, arrival: true, observed: observed)
             let sta = time(call["sta"])
@@ -167,21 +167,21 @@ enum DarwinDecoder {
     static func departure(service: [String: Any], locations: [[String: Any]], boarding: Int,
         destination: Station, observed: Date, id: String, hasCompleteRoute: Bool = false) -> Departure? {
         let originCall = locations[boarding]
+        let hasBoardingReport = reported(originCall, arrival: false, observed: observed) != nil
         guard isPassengerCall(originCall),
               let originCode = originCall["crs"] as? String, var origin = Station(rawValue: originCode),
               let scheduled = time(originCall["std"]),
-              (originCall["serviceIsSupressed"] as? Bool != true || reported(originCall, arrival: false, observed: observed) != nil
-                || hasCompleteRoute && originCall["isCancelled"] as? Bool == true),
+              (originCall["serviceIsSupressed"] as? Bool != true || hasBoardingReport || hasCompleteRoute),
               let destinationIndex = locations.indices.dropFirst(boarding + 1).first(where: {
                   locations[$0]["crs"] as? String == destination.rawValue &&
                   isPassengerCall(locations[$0])
               }) else { return nil }
         origin.displayName = originCall["locationName"] as? String
         let destinationCall = locations[destinationIndex]
-        guard visibleOrCompleted(destinationCall, observed: observed)
-                || hasCompleteRoute && destinationCall["isCancelled"] as? Bool == true else { return nil }
+        let keepsEndpoints = hasCompleteRoute || hasBoardingReport
+        guard visibleOrCompleted(destinationCall, observed: observed) || keepsEndpoints else { return nil }
         let route = routeStops(locations, boarding: boarding, destination: destinationIndex, observed: observed,
-            id: id, includesSuppressedCancellations: hasCompleteRoute)
+            id: id, includesSuppressedEndpoints: keepsEndpoints)
         let terminal = locations.last(where: { isPassengerCall($0) && !isWithdrawn($0) })
         let terminalActual = terminal.flatMap {
             reported($0, arrival: true, observed: observed) ?? reported($0, arrival: false, observed: observed)

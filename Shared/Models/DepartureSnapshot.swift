@@ -7,6 +7,9 @@ struct DepartureSnapshot: Codable, Sendable {
     var stationNotices: [StationNotice]? = nil
     var routeKey: String? = nil
     var hasLaterDepartures: Bool? = nil
+    var recentDepartures: [Departure]? = nil
+
+    var reports: [Departure] { departures + (recentDepartures ?? []) }
 
     func isFresh(at date: Date, settings: RouteSettings = RouteSettings()) -> Bool {
         RailDate.isFreshReport(fetchedAt, at: date)

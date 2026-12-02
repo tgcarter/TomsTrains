@@ -108,6 +108,8 @@ struct DepartureRow: View {
             } else if let actual = departure.routeStops?.first(where: \.isBoarding)?.actualDeparture {
                 Text("Departed \(RailTime.string(actual)) · \(departure.departureStatus.label)")
                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            } else if departure.hasDeparted(at: departure.observedAt ?? .distantPast) {
+                Text("Departed").font(.caption.weight(.medium)).foregroundStyle(.secondary)
             } else {
                 Text("Departure unconfirmed · \(departure.status.label)")
                     .font(.caption).foregroundStyle(.secondary)

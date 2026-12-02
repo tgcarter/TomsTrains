@@ -14,6 +14,7 @@ private struct MainTabs: View {
     @State private var selection = Page.commute
     @State private var settings = RouteSettings.load()
     @State private var tracker = TrainTracker()
+    @State private var liveBoard = LiveBoardState()
 
     var body: some View {
         TabView(selection: $selection) {
@@ -21,7 +22,7 @@ private struct MainTabs: View {
                 DepartureBoardView(settings: $settings, tracker: tracker, isVisible: selection == .commute)
             }
             Tab("Live", systemImage: "list.bullet.rectangle", value: Page.live) {
-                LiveStationBoardView(isVisible: selection == .live)
+                LiveStationBoardView(isVisible: selection == .live, boardState: $liveBoard)
             }
             Tab("Plan", systemImage: "map", value: Page.plan) {
                 JourneyPlannerView()

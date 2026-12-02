@@ -80,6 +80,8 @@ struct DepartureBoardView: View {
                     if board.canLoadEarlier {
                         BoardPageButton(title: "See Earlier", isLoading: board.isLoadingEarlier) {
                             await board.loadEarlier()
+                            guard !Task.isCancelled else { return }
+                            for departure in board.visibleEarlier { tracker.receive(departure) }
                         }
                     }
 
@@ -204,7 +206,7 @@ struct DepartureBoardView: View {
         tracker.pruneExpired(settings: settings)
         await board.refresh(settings: settings, resetPagination: resetPagination)
         guard !Task.isCancelled else { return }
-        for departure in board.snapshot?.departures ?? [] { tracker.receive(departure) }
+        for departure in (board.snapshot?.reports ?? []) + board.visibleEarlier { tracker.receive(departure) }
         if resetPagination {
             await tracker.refresh()
             await tracker.autoTrack(at: Date())

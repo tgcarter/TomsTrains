@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LiveStationBoardView: View {
     let isVisible: Bool
+    @Binding var boardState: LiveBoardState
     private let provider = LiveStationBoardProvider()
 
     @Environment(\.scenePhase) private var scenePhase
@@ -9,11 +10,7 @@ struct LiveStationBoardView: View {
     @State private var directory = StationSearchDirectory()
     @State private var searches = LiveBoardSearches.load()
     @State private var showsFilterPicker = false
-    @State private var snapshot: LiveStationBoard?
     @State private var now = Date()
-    @State private var failure: (BoardRequest, String)?
-    @State private var requestID: UUID?
-    @State private var pages = LiveBoardPages()
     @State private var isRefreshingManually = false
     @State private var selectedTrain: LiveStationTrain?
     @State private var selectedNotice: StationNotice.Group?
@@ -23,42 +20,23 @@ struct LiveStationBoardView: View {
     private var mode: LiveBoardMode { searches.mode }
     private var filterTitle: String { mode == .departures ? "Going To" : "Earlier Stop" }
 
-    private var request: BoardRequest? {
-        station.map { BoardRequest(station: $0, mode: mode, filter: filterStation) }
+    private var request: LiveBoardRequest? {
+        station.map { LiveBoardRequest(station: $0, mode: mode, filter: filterStation) }
     }
 
-    private var matchingSnapshot: LiveStationBoard? {
-        guard let snapshot, snapshot.station == station, snapshot.mode == mode,
-              snapshot.filterStation == filterStation else { return nil }
-        return snapshot
-    }
-
-    private var currentBoard: LiveStationBoard? {
-        guard let board = matchingSnapshot, board.isFresh(at: now) else { return nil }
-        return board
-    }
-
-    private var boardMessage: String? {
-        if let failure, failure.0 == request {
-            return currentBoard == nil ? failure.1 : "Couldn’t refresh. Showing the last update."
-        }
-        if matchingSnapshot != nil && currentBoard == nil {
-            return "The last station board is out of date. Pull down to try again."
-        }
-        return nil
-    }
+    private var displayedBoard: LiveStationBoard? { boardState.board(for: request) }
 
     private var loadedPages: [LiveStationBoard] {
-        [pages[.earlier]?.board, pages[.later]?.board].compactMap(\.self)
-            .filter { $0.station == station && $0.mode == mode && $0.filterStation == filterStation && $0.isFresh(at: now) }
+        [boardState.pages[.earlier]?.board, boardState.pages[.later]?.board].compactMap(\.self)
+            .filter { request?.matches($0) == true && $0.isFresh(at: now) }
     }
 
     private var nextExpiry: Date? {
-        (loadedPages + [currentBoard].compactMap(\.self)).map(\.expiresAt).min()
+        loadedPages.map(\.expiresAt).min()
     }
 
     private var visibleTrains: [LiveStationTrain] {
-        let current = currentBoard?.trains ?? []
+        let current = displayedBoard?.trains ?? []
         let extras = loadedPages.flatMap(\.trains)
         return extras.isEmpty ? current : LiveStationTrain.ordered(extras + current)
     }
@@ -124,7 +102,7 @@ struct LiveStationBoardView: View {
             .scrollDismissesKeyboard(.interactively)
             .refreshable { await refreshCurrentView() }
             .onChange(of: searches) { _, updated in updated.save() }
-            .onChange(of: request) { pages = LiveBoardPages() }
+            .onChange(of: request) { _, request in boardState.select(request) }
             .task(id: expiry) {
                 guard let expiry else { return }
                 do { try await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow))) }
@@ -160,17 +138,17 @@ struct LiveStationBoardView: View {
     }
 
     @ViewBuilder private var boardContent: some View {
-        let message = boardMessage
+        let message = boardState.message(for: request)
         if let message {
             Section {
                 Label(message, systemImage: "wifi.exclamationmark")
                     .font(.footnote).foregroundStyle(.secondary)
-                if currentBoard == nil, let request {
+                if displayedBoard?.servicesUnavailable != false, let request {
                     Button("Try Again") { Task { await refresh(request) } }
                 }
             }
         }
-        if let board = currentBoard {
+        if let board = displayedBoard {
             if !board.notices.isEmpty {
                 Section("Travel Disruption") {
                     ForEach(StationNotice.grouped(board.notices)) { notice in
@@ -212,28 +190,20 @@ struct LiveStationBoardView: View {
 
     private func clearSearch() {
         searches.clearSelection()
-        snapshot = nil
-        failure = nil
-        requestID = nil
-    }
-
-    private struct BoardRequest: Equatable {
-        let station: Station
-        let mode: LiveBoardMode
-        let filter: Station?
+        boardState = LiveBoardState()
     }
 
     private func updateBoardClock() {
         let date = Date()
         now = date
-        pages.expire(at: date)
+        boardState.pages.expire(at: date)
     }
 
     private func refreshCurrentView() async {
         guard !isRefreshingManually else { return }
         isRefreshingManually = true
         defer { isRefreshingManually = false }
-        pages = LiveBoardPages()
+        boardState.pages = LiveBoardPages()
         if (draftQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let request {
             await refresh(request)
         } else {
@@ -241,9 +211,9 @@ struct LiveStationBoardView: View {
         }
     }
 
-    @ViewBuilder private func pageButton(_ window: LiveBoardWindow, for selection: BoardRequest) -> some View {
+    @ViewBuilder private func pageButton(_ window: LiveBoardWindow, for selection: LiveBoardRequest) -> some View {
         let earlier = window == .earlier
-        let page = pages[window]
+        let page = boardState.pages[window]
         if let board = page?.board {
             if board.trains.isEmpty {
                 Text(earlier ? "No earlier services available" : "No later services available")
@@ -260,36 +230,34 @@ struct LiveStationBoardView: View {
         }
     }
 
-    private func loadPage(_ window: LiveBoardWindow, for selection: BoardRequest) async {
-        guard request == selection, let id = pages.begin(window) else { return }
-        defer { pages.finish(window, id: id, with: nil) }
+    private func loadPage(_ window: LiveBoardWindow, for selection: LiveBoardRequest) async {
+        guard request == selection, let id = boardState.pages.begin(window) else { return }
+        defer { boardState.pages.finish(window, id: id, with: nil) }
         do {
             let board = try await provider.board(for: selection.station, mode: selection.mode,
                 filter: selection.filter, window: window, at: Date())
             guard !Task.isCancelled, request == selection else { return }
             updateBoardClock()
             guard !board.servicesUnavailable, board.isFresh(at: now) else { throw RailAPIError.unavailable }
-            pages.finish(window, id: id, with: .loaded(board))
+            boardState.pages.finish(window, id: id, with: .loaded(board))
         } catch {
             guard !Task.isCancelled, request == selection else { return }
-            pages.finish(window, id: id, with: .failed)
+            boardState.pages.finish(window, id: id, with: .failed)
         }
     }
 
-    private func refresh(_ selection: BoardRequest) async {
-        let id = UUID()
-        requestID = id
+    private func refresh(_ selection: LiveBoardRequest) async {
+        let id = boardState.beginRefresh(for: selection)
         updateBoardClock()
         do {
             let updated = try await provider.board(for: selection.station, mode: selection.mode,
                 filter: selection.filter, at: now)
-            guard !Task.isCancelled, requestID == id, request == selection else { return }
+            guard !Task.isCancelled, request == selection else { return }
             updateBoardClock()
             guard updated.isFresh(at: now) else { throw RailAPIError.unavailable }
-            snapshot = updated
-            failure = nil
+            boardState.receive(updated, id: id)
         } catch {
-            guard !Task.isCancelled, requestID == id, request == selection else { return }
+            guard !Task.isCancelled, request == selection else { return }
             updateBoardClock()
             let message: String
             if case RailAPIError.missingKey = error, selection.mode == .arrivals {
@@ -297,7 +265,7 @@ struct LiveStationBoardView: View {
             } else {
                 message = (error as? RailAPIError)?.errorDescription ?? "Couldn’t load the station board."
             }
-            failure = (selection, message)
+            boardState.fail(message, id: id)
         }
     }
 }

@@ -48,6 +48,18 @@ private actor SuspendedBoardProvider: DepartureProviding {
     }
 }
 
+private actor TransitioningBoardProvider: DepartureProviding {
+    var reports: [Departure]
+    init(_ reports: [Departure]) { self.reports = reports }
+
+    func snapshot(at date: Date) async throws -> DepartureSnapshot {
+        DepartureSnapshot(fetchedAt: date, departures: reports)
+    }
+
+    func earlierDepartures(at date: Date, before: Date?) async throws -> [Departure] { [] }
+    func removeTrainsFromFeed() { reports = [] }
+}
+
 final class DepartureBoardTests: XCTestCase {
     private func date(_ value: String) -> Date { DarwinDecoder.time(value)! }
     private func services(start: Date, count: Int) -> [Departure] {
@@ -105,6 +117,23 @@ final class DepartureBoardTests: XCTestCase {
         await board.loadEarlier()
         XCTAssertEqual(board.visibleEarlier.count, 16)
         XCTAssertEqual(board.visibleEarlier.map(\.scheduled), board.visibleEarlier.map(\.scheduled).sorted())
+    }
+
+    @MainActor func testOmittedDelayedTrainRemainsInEarlierAfterRefreshWithoutInventingDeparture() async throws {
+        let now = date("2026-09-22T16:00:00")
+        var service = try XCTUnwrap(services(start: now.addingTimeInterval(-180), count: 1).first)
+        service.status = .delayedWithoutEstimate
+        let provider = TransitioningBoardProvider([service])
+        let board = DepartureBoard(provider: provider, settings: RouteSettings(), clock: { now })
+        await board.refresh()
+        XCTAssertEqual(board.departures.map(\.id), [service.id])
+
+        await provider.removeTrainsFromFeed()
+        await board.refresh(resetPagination: true)
+        await board.loadEarlier()
+        XCTAssertTrue(board.departures.isEmpty)
+        XCTAssertEqual(board.visibleEarlier.map(\.id), [service.id])
+        XCTAssertNil(board.visibleEarlier.first?.actualDeparture)
     }
     @MainActor func testManualRefreshClearsExpandedResultsAndRestartsPagination() async {
         let now = date("2026-09-22T16:00:00")

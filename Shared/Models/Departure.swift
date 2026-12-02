@@ -38,14 +38,14 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
         if (previous.observedAt ?? .distantPast) > (observedAt ?? .distantPast) {
             return previous.mergingEarlierStops(from: self)
         }
-        var latest = self
+        var latest = retainingHistoricalReport(from: previous)
         if latest.serviceOrigin == nil {
             latest.serviceOrigin = previous.serviceOrigin
         } else if latest.serviceOrigin?.name == previous.serviceOrigin?.name,
                   latest.serviceOrigin?.scheduledDeparture == nil {
             latest.serviceOrigin = previous.serviceOrigin
         }
-        guard let stops = routeStops, let boarding = stops.firstIndex(where: \.isBoarding),
+        guard let stops = latest.routeStops, let boarding = stops.firstIndex(where: \.isBoarding),
               let oldStops = previous.routeStops, let oldBoarding = oldStops.firstIndex(where: \.isBoarding),
               oldBoarding > 0 else { return latest }
         func callTime(_ stop: RouteStop) -> Date? {
@@ -74,9 +74,14 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
         return result
     }
 
+    var actualDeparture: Date? { routeStops?.first(where: \.isBoarding)?.actualDeparture }
+
+    func hasFreshReport(at date: Date) -> Bool {
+        observedAt.map { RailDate.isFreshReport($0, at: date) } == true
+    }
+
     var departureStatus: ServiceStatus {
-        guard status != .cancelled,
-              let actual = routeStops?.first(where: \.isBoarding)?.actualDeparture else { return status }
+        guard status != .cancelled, let actual = actualDeparture else { return status }
         let minutes = Int((actual.timeIntervalSince(scheduled) / 60).rounded())
         return minutes > 0 ? .delayed(minutes: minutes) : (minutes < 0 ? .early(minutes: -minutes) : .onTime)
     }
@@ -93,8 +98,10 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
         if let oldBoarding = previous.routeStops?.first(where: \.isBoarding),
            let index = result.routeStops?.firstIndex(where: \.isBoarding) {
             if result.serviceRID == nil, result.routeStops?[index].platform == nil { result.routeStops?[index].platform = oldBoarding.platform }
-            if result.routeStops?[index].actualDeparture == nil, result.status != .cancelled {
-                result.routeStops?[index].actualDeparture = oldBoarding.actualDeparture
+            if result.routeStops?[index].actualDeparture == nil, result.status != .cancelled,
+               result.routeStops?[index].isCancelled == false, let actual = oldBoarding.actualDeparture {
+                result.routeStops?[index].actualDeparture = actual
+                result.routeStops?[index].actual = actual
             }
         }
         return result
@@ -160,8 +167,18 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
         "\(origin.shortName) → \(callingAt.first?.shortName ?? destination)"
     }
 
+    func hasDeparted(at date: Date) -> Bool {
+        guard status != .cancelled else { return false }
+        if let actualDeparture, actualDeparture <= date { return true }
+        guard let routeStops, let boarding = routeStops.firstIndex(where: \.isBoarding) else { return false }
+        // A confirmed movement beyond boarding proves the train has left, even if the boarding report is missing.
+        return routeStops.dropFirst(boarding + 1).contains { stop in
+            !stop.isCancelled && (stop.actual ?? stop.actualDeparture).map { scheduled <= $0 && $0 <= date } == true
+        }
+    }
+
     private func isUpcoming(at date: Date) -> Bool {
-        if let departed = routeStops?.first(where: \.isBoarding)?.actualDeparture, departed <= date { return false }
+        if hasDeparted(at: date) { return false }
         // An unquantified delay remains on the board until a fresh response removes it.
         // The containing snapshot expires after five minutes.
         switch status {
@@ -214,12 +231,14 @@ struct Departure: Identifiable, Equatable, Codable, Sendable {
 
 
 extension Departure {
-    static func earlier(from services: [Departure], at date: Date, selection: RouteSelection, since: Date? = nil) -> [Departure] {
+    static func earlier(from services: [Departure], at date: Date, selection: RouteSelection, since: Date? = nil,
+                        missingFromUpcoming: Set<String> = []) -> [Departure] {
         var seen = Set<String>()
         return services.filter { service in
             guard selection.includes(service), service.scheduled >= (since ?? date.addingTimeInterval(-7200)) else { return false }
             // History and upcoming must use the same departure boundary.
-            return !service.isUpcoming(at: date)
+            return !service.isUpcoming(at: date) || (missingFromUpcoming.contains(service.id)
+                && (service.expected ?? service.scheduled).addingTimeInterval(60) <= date)
         }.sorted {
             if $0.scheduled != $1.scheduled { return $0.scheduled < $1.scheduled }
             return ($0.expectedArrival ?? .distantFuture) < ($1.expectedArrival ?? .distantFuture)
